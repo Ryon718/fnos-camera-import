@@ -41,6 +41,25 @@ def mode_for(name, is_dir):
     return 0o644
 
 
+def normalize(data):
+    """把 CRLF 收敛成 LF。
+
+    .gitattributes 已经强制 LF，但这条是最后一道保险：在 Windows 上用记事本
+    之类改过文件、或从别处拷进来，可能带回 CRLF。而 cmd/main 的第一行是
+    `#!/bin/bash`，带 \\r 就变成 `#!/bin/bash\\r`，Linux 上直接
+    "bad interpreter: No such file or directory"，应用装完起不来。
+
+    判断依据：含 NUL 字节或不是合法 UTF-8 的，视为二进制原样保留。
+    """
+    if b"\x00" in data:
+        return data
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data
+    return data.replace(b"\r\n", b"\n")
+
+
 def add_path(tar, full, arcname):
     """把一个文件或目录（含子项）加进 tar，权限按规则写死。"""
     is_dir = os.path.isdir(full)
@@ -54,9 +73,10 @@ def add_path(tar, full, arcname):
         for child in sorted(os.listdir(full)):
             add_path(tar, os.path.join(full, child), arcname + "/" + child)
     else:
-        ti.size = os.path.getsize(full)
         with open(full, "rb") as f:
-            tar.addfile(ti, f)
+            data = normalize(f.read())
+        ti.size = len(data)
+        tar.addfile(ti, io.BytesIO(data))
 
 
 def build_app_tgz():

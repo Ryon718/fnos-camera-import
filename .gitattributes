@@ -1,7 +1,7 @@
-# 默认按文本处理，下面几类强制 LF —— 它们会在 Linux 上执行，
-# 一旦被转成 CRLF，bash 会报 "bad interpreter: /bin/bash^M"。
-# 注意必须用 **/ 前缀，否则 cmd/* 只匹配根目录下的 cmd/。
-* text=auto
+# 整个仓库统一 LF。这些文件最终要在 Linux 上执行，
+# 一旦被转成 CRLF，bash 会报 "bad interpreter: /bin/bash^M"，
+# 应用装上去直接起不来。
+* text=auto eol=lf
 
 **/cmd/*       text eol=lf
 *.sh           text eol=lf

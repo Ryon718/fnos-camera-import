@@ -34,6 +34,17 @@ def mode_for(rel, isdir):
     return 0o644
 
 
+def normalize(data):
+    """CRLF → LF。源码包会在 Linux 上解压并执行，带 \\r 的脚本跑不起来。"""
+    if b"\x00" in data:
+        return data
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data
+    return data.replace(b"\r\n", b"\n")
+
+
 def add(t, path, arc):
     ti = tarfile.TarInfo(arc)
     ti.mode = mode_for(arc, path.is_dir())
@@ -48,7 +59,7 @@ def add(t, path, arc):
                 continue
             add(t, c, arc + "/" + c.name)
     else:
-        data = path.read_bytes()
+        data = normalize(path.read_bytes())
         ti.size = len(data)
         t.addfile(ti, io.BytesIO(data))
 
