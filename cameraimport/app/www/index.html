@@ -20,6 +20,7 @@
   .dot{width:9px;height:9px;border-radius:50%;background:#c2c6cc}
   .dot.on{background:var(--ok);box-shadow:0 0 0 4px rgba(18,161,80,.14)}
   .dot.run{background:var(--accent);box-shadow:0 0 0 4px rgba(47,107,255,.16);animation:pulse 1.4s infinite}
+  .dot.err{background:var(--danger,#e5484d);box-shadow:0 0 0 4px rgba(229,72,77,.16)}
   @keyframes pulse{50%{opacity:.35}}
   .badge{font-size:12px;color:var(--sub);margin-left:auto}
 
@@ -387,10 +388,15 @@ function updateUserHint(){
 function renderStatus(s){
   const st = s.status || {};
   const running = !!st.running;
-  $("dot").className = "dot " + (running ? "run" : (CFG.enabled ? "on" : ""));
-  $("badge").textContent = running ? "正在导入" : (CFG.enabled ? "待命中" : "已停用");
+  // stale：后端发现 status.json 超过 90 秒没更新，判定上次导入异常中止。
+  // 必须比"空闲"更醒目 —— 这种时候相册里可能只拷了一半，用户得知道要重来。
+  const stale = !running && st.phase === "stale";
+  $("dot").className = "dot " + (running ? "run" : (stale ? "err" : (CFG.enabled ? "on" : "")));
+  $("badge").textContent = running ? "正在导入"
+    : (stale ? "上次导入异常中止" : (CFG.enabled ? "待命中" : "已停用"));
 
-  $("stPhase").textContent = running ? (st.phase === "eject" ? "正在弹出设备" : "正在拷贝素材") : "空闲";
+  $("stPhase").textContent = running ? (st.phase === "eject" ? "正在弹出设备" : "正在拷贝素材")
+    : (stale ? "导入进程已消失，请重新插入设备" : "空闲");
   const dev = (s.devices && s.devices[0]) || null;
   $("stDev").textContent = dev ? `${dev.name}  ${fmtSize(dev.size)}` : "未检测到";
   if(running){

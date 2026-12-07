@@ -161,7 +161,20 @@ def read_status():
     if os.path.exists(STATUS_PATH):
         try:
             with open(STATUS_PATH, "r", encoding="utf-8") as f:
-                return json.load(f)
+                st = json.load(f)
+            # 心跳判定。status.json 只由 importer 写，没有任何外部监督者。
+            # importer 一旦被 kill 或异常消失，这里会一直读到它留下的最后一帧
+            # running=true，界面就永远停在某个百分比上，看着像卡死。
+            # 90 秒没有任何更新（importer 每 2 秒至少写一次心跳）即判定为异常中止，
+            # 如实告诉用户进程已经没了，而不是继续假装在跑。
+            if st.get("running"):
+                ts = st.get("ts") or 0
+                if ts and (time.time() - ts) > 90:
+                    st["running"] = False
+                    st["phase"] = "stale"
+                    st["speed"] = ""
+                    st["eta"] = 0
+            return st
         except Exception:
             pass
     return {"running": False}

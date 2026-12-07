@@ -16,7 +16,6 @@ STATUS="$CAM_VAR/status.json"
 HISTORY="$CAM_VAR/history.jsonl"
 LOG="$CAM_VAR/log/importer.log"
 STAGE="$CAM_VAR/stage"
-LOCK="$CAM_VAR/run.lock"
 NOTIFY_BIN="${CAM_APPDEST}/notify.sh"
 START_TS=$(date +%s)
 
@@ -33,15 +32,55 @@ elif command -v python >/dev/null 2>&1 && \
 fi
 
 # 同一时刻只跑一个实例。
-# 这里必须用 -w 等待，不能用 -n 立即退出：watcher 处理完一块盘会紧接着处理
-# 下一块（相机内置存储与 SD 卡同时出现），上一实例刚结束、锁尚未释放的瞬间，
-# -n 会让第二块直接退出；而过去这里还 exit 0，watcher 便当成"已处理"记入
-# SEEN，结果是 SD 卡一个文件都没导进，界面却显示"空闲"。
-exec 9>"$LOCK" 2>/dev/null || { log "无法打开锁文件 $LOCK"; exit 1; }
-if ! flock -w 90 9; then
+#
+# v1.0.3 之前用 `exec 9>lock; flock -w 90 9`。这个方案的致命缺陷是锁挂在文件
+# 描述符上，而 fd 会被 fork 继承：脚本里任何一处 `( ... )`、`$(...)`、进程替换
+# 都会把 fd 9 带进子进程。子进程拿着同一个 fd 再 flock 时，内核认为"这个 fd
+# 已经持有该锁"，直接返回成功 —— 于是两个 importer 同时跑、两路 rsync 往同一个
+# 目录写同一批文件。实测一次导入在 21:05:54 打出"任务结束"，rsync 却继续裸跑到
+# 21:46，期间没有校验、没有通知、没有 history、卡也没弹出。
+#
+# 改成 mkdir 原子锁 + 存活探测：mkdir 是文件系统级原子操作，不经过 fd，fork 再多
+# 也复制不走。锁目录里记 pid，进程已消失就判定为陈旧锁（上次被 kill 留下的）并
+# 清理，不会像 flock 那样在没有进程持有时依然占着。
+LOCKDIR="$CAM_VAR/run.lock.d"
+acquire_lock() {
+    local waited=0 old
+    while :; do
+        if mkdir "$LOCKDIR" 2>/dev/null; then
+            echo $$ > "$LOCKDIR/pid"
+            LOCK_HELD=1
+            return 0
+        fi
+        old=$(cat "$LOCKDIR/pid" 2>/dev/null)
+        if [ -n "$old" ] && kill -0 "$old" 2>/dev/null; then
+            :                       # 持有者还活着，继续等
+        else
+            log "清理陈旧锁（pid=${old:-未知} 已不存在）"
+            rm -rf "$LOCKDIR" 2>/dev/null
+            continue
+        fi
+        [ "$waited" -ge 90 ] && return 75
+        sleep 1
+        waited=$((waited + 1))
+    done
+}
+
+LOCK_HELD=0
+if ! acquire_lock; then
     log "等待 90 秒仍未取得锁（另一实例仍在运行），本次跳过，稍后重试"
     exit 75        # EX_TEMPFAIL：告知 watcher 这是可重试的临时失败
 fi
+
+# 退出时一定要还锁，否则下一次导入会被自己挡住 90 秒。
+cleanup_lock() {
+    local p
+    p=$(cat "$LOCKDIR/pid" 2>/dev/null)
+    [ "$p" = "$$" ] && rm -rf "$LOCKDIR" 2>/dev/null
+    return 0
+}
+trap cleanup_lock EXIT
+trap 'log "收到终止信号，清理后退出"; exit 143' TERM INT
 
 # ---------- 配置 ----------
 get_cfg() {  # key default
@@ -127,7 +166,7 @@ notify() {  # event KEY=VAL...
         skip)    [ "$N_ON_SKIP" = "true" ]    || return 0 ;;
     esac
     [ -x "$NOTIFY_BIN" ] || { log "通知模块不可执行：$NOTIFY_BIN"; return 0; }
-    "$NOTIFY_BIN" "$ev" "$@" 9>&- >>"$LOG" 2>&1 || true
+    "$NOTIFY_BIN" "$ev" "$@" >>"$LOG" 2>&1 || true
 }
 
 # ---------- 状态 ----------
@@ -268,23 +307,44 @@ process_part() {
     # 旧布局照搬了相机内部结构（<容量-UUID>/DCIM/CAM_001/文件），三层嵌套对浏览
     # 和相册都没有意义。现在按 layout 直接摊平到目标目录下：
     #   month（默认）2026-12/文件名   day 2026-12-05/文件名   flat 直接放目标目录
+    #
+    # 判重绝对不能只看「$DEST/<本次算出来的 bucket>/<文件名>」。
+    # 用户换过布局（month↔day↔flat），或者早期版本按 <容量-UUID>/DCIM/CAM_001/
+    # 三层结构导过同一张卡，文件其实早就在库里，只是不在这次算出来的那个位置。
+    # 只看目标路径就会把它当成新文件整份重传 —— 实测一张卡重传了 44GB。
+    # 所以先对整个目标库建一次「文件名 + 字节数」索引，跨目录认定同一个文件。
     mkdir -p "$STAGE"
+    local IDX="$STAGE/have.$$.idx"
+    find "$DEST" -type f -printf '%f\t%s\n' 2>/dev/null > "$IDX"
+    local HAVE_N
+    HAVE_N=$(awk 'END{print NR}' "$IDX")
+    local -A HAVESET=()
+    local hb hs
+    while IFS=$'\t' read -r hb hs; do
+        [ -n "$hb" ] || continue
+        HAVESET["$hb|$hs"]=1
+    done < "$IDX"
+    rm -f "$IDX"
+
     local PLAN="$STAGE/plan.$$.tsv"
     : > "$PLAN"
-    local full name leaf bucket tgt size
+    local full name leaf bucket size SKIP_HAVE=0
     while IFS=$'\t' read -r full size; do
         [ -z "$full" ] && continue
         name="${full##*/}"
         leaf="${full%/*}"
-        bucket=$(file_bucket "$name" "$full")
-        tgt="$DEST/$bucket/$name"
-        # 已存在且大小一致 → 已经导入过，不进本次队列
-        if [ -f "$tgt" ] && [ "$(stat -c %s "$tgt" 2>/dev/null)" = "$size" ]; then
+        # 库里已有同名且字节数完全相同的文件 → 已导入过，不进本次队列
+        if [ -n "${HAVESET["$name|$size"]:-}" ]; then
+            SKIP_HAVE=$((SKIP_HAVE + 1))
             continue
         fi
+        bucket=$(file_bucket "$name" "$full")
         printf '%s\t%s\t%s\t%s\n' "$bucket" "$leaf" "$name" "$size" >> "$PLAN"
     done < <(find "$MP/DCIM" -type f ! -iname '*.THM' ! -iname '*.DAT' \
                 ${FEX[@]+"${FEX[@]}"} -printf '%p\t%s\n' 2>/dev/null)
+
+    [ "$SKIP_HAVE" -gt 0 ] && \
+        log "/dev/$DEV 目标库已有 $SKIP_HAVE 个同名同大小文件，跳过（库索引 $HAVE_N 条）"
 
     local PEND BYTES_TOTAL
     PEND=$(awk 'END{print NR}' "$PLAN")
@@ -307,7 +367,7 @@ process_part() {
     local COPY_START COPY_SECS AVG_BPS
     local SPD_MAX="" SPD_MIN="" SPD_CNT=0 bps
     local LAST_SPEED="" last_ts=0 now
-    local cur_bytes done_total overall eta el run_start_bytes
+    local cur_bytes=0 done_total=0 overall=0 eta=-1 el=0 run_start_bytes=0
     COPY_START=$(date +%s)
 
     # 按 (目标子目录, 源子目录) 分组，每组一次 rsync。
@@ -333,16 +393,47 @@ process_part() {
         # 用 rsync 默认的 quick check（大小 + mtime，mtime 由 -t 保留）：
         # 完整的文件照样跳过，不完整的会重传，新文件正常传输。
         run_start_bytes=$BYTES
-        exec 8< <( exec 9>&-; rsync -rt --partial --no-inc-recursive \
-                           --info=progress2 --chown="$OWNER_UID:$OWNER_GID" \
-                           "${EX[@]}" --files-from="$nlist" --out-format='%i|%n|%l' \
-                           "$gl/" "$destdir/" 2>>"$LOG" \
-                   | tr '\r' '\n'; echo "__RC=${PIPESTATUS[0]}" )
+        local ncnt nbytes
+        read -r ncnt nbytes < <(awk -F'\t' -v b="$gb" -v l="$gl" \
+            '$1==b && $2==l {n++; s+=$4} END{print n+0, s+0}' "$PLAN")
+        log "rsync 开始 $gl → $destdir（$ncnt 个 / $nbytes 字节）"
+
+        # 用 coproc，不用 `exec 8< <( ... )`。
+        # v1.0.3 的真实事故：脚本先退出了，rsync 还在后台裸跑 40 分钟，校验、
+        # 通知、history、弹卡全部跳过，界面却显示"空闲"。进程替换拿不到子进程
+        # pid，就无法 wait —— 脚本想走就走。coproc 有 pid，循环结束后 wait
+        # 到底，脚本退出时 rsync 一定已经结束。
+        # coproc 里开 pipefail，是为了让 wait 拿到 rsync 的退出码而不是 tr 的。
+        coproc RSYNC_PIPE {
+            set -o pipefail
+            rsync -rt --partial --no-inc-recursive \
+                  --info=progress2 --chown="$OWNER_UID:$OWNER_GID" \
+                  "${EX[@]}" --files-from="$nlist" --out-format='%i|%n|%l' \
+                  "$gl/" "$destdir/" 2>>"$LOG" | tr '\r' '\n'
+        }
+        local RSPID="${RSYNC_PIPE_PID:-}"
+        local rfd="${RSYNC_PIPE[0]:-}"
+        local rc_read
+
+        # read 带 -t 2：rsync 在一大批小文件里可能十几秒不吐一行，没有这个超时，
+        # while 会一直阻塞，status.json 也就一直是旧值，界面看起来像卡死。
         # 注意：不能用 `IFS='|' read` 之后再判断行内是否含 |，那样 | 已被切走，
         # 判断恒为假（这个坑让 v1.0.2 的计数一直是 0）。整行读入再自己拆。
-        while IFS= read -r raw <&8; do
+        while :; do
+            if IFS= read -r -t 2 raw <&"$rfd"; then
+                :
+            else
+                rc_read=$?
+                if [ "$rc_read" -gt 128 ]; then
+                    # 超时（>128 是 read 的超时返回），rsync 还活着，只是没输出
+                    set_status true copying "$DEV" "$TAG" "$DONE" "$PEND" \
+                               "$overall" "$LAST_SPEED" "$eta"
+                    continue
+                fi
+                break
+            fi
+
             case "$raw" in
-                __RC=*) RC="${raw#__RC=}"; continue ;;
                 "") continue ;;
             esac
 
@@ -406,9 +497,17 @@ process_part() {
                 fi
             fi
         done
-        exec 8<&-
+        eval "exec ${rfd}<&-" 2>/dev/null
+        RC=0
+        if [ -n "$RSPID" ]; then
+            wait "$RSPID" 2>/dev/null || RC=$?
+        else
+            RC=1
+            log "rsync 未能启动（coproc 无 pid）"
+        fi
+        log "rsync 结束 $gl rc=$RC，本次实传 $((BYTES - run_start_bytes)) 字节 / $DONE 个（累计）"
         rm -f "$nlist"
-    done < <( exec 9>&-; awk -F'\t' '{print $1 "\t" $2}' "$PLAN" | sort -u )
+    done < <( awk -F'\t' '{print $1 "\t" $2}' "$PLAN" | sort -u )
 
     # 拷贝阶段耗时与实测平均速率（不取 rsync 的估算，用自己记时更准）
     COPY_SECS=$(( $(date +%s) - COPY_START ))
@@ -518,13 +617,16 @@ process_disk() {
     wait_partitions "$PK"
     log "处理可移动磁盘 /dev/$PK（removable=$REMOVABLE tran=${TRAN:-?}）"
 
-    local parts part
+    local parts part prc=0
     parts=$(lsblk -lnpo NAME "/dev/$PK" 2>/dev/null | tail -n +2)
     [ -z "$parts" ] && parts="/dev/$PK"
 
     for part in $parts; do
         [ -b "$part" ] || continue
-        process_part "$(basename "$part")"
+        # 必须接住返回值：过去这里直接调、丢弃结果，process_part 返回 1（校验
+        # 未通过）也照样让 process_disk 成功返回，watcher 便把这块盘记入 SEEN，
+        # 那批没到位的文件永远不会重试。
+        process_part "$(basename "$part")" || prc=1
     done
 
     if [ "$EJECT" = "true" ]; then
@@ -541,6 +643,7 @@ process_disk() {
             log "弹出 /dev/$PK 失败（可能被系统挂载服务占用）"
         fi
     fi
+    return "$prc"
 }
 
 # ---------- 主流程 ----------

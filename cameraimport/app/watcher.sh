@@ -40,7 +40,10 @@ LAST_NOTIFY=$(stat -c %Y "$NOTIFY_T" 2>/dev/null || echo 0)
 log_msg "启动，轮询间隔 3s"
 
 run_import() {  # 参数可为空（扫全部）
-    "$CAM_APPDEST/importer.sh" "$@" >> "$IMPLOG" 2>&1
+    # 8>&- 必须加：fd 8 是 watcher 的单例锁，importer 会跑几十分钟，被它继承
+    # 就等于锁被一个长命子进程攥着 —— 期间 watcher 一旦重启，新实例拿不到锁、
+    # 直接退出，界面上却看不出任何异常。
+    "$CAM_APPDEST/importer.sh" "$@" 8>&- >> "$IMPLOG" 2>&1
 }
 
 while :; do
