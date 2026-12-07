@@ -32,8 +32,16 @@ elif command -v python >/dev/null 2>&1 && \
     PYBIN=python
 fi
 
-# 同一时刻只跑一个实例（watcher 是串行的，这里防手动并发）
-exec 9>"$LOCK" 2>/dev/null && flock -n 9 || { log "已有实例在运行，退出"; exit 0; }
+# 同一时刻只跑一个实例。
+# 这里必须用 -w 等待，不能用 -n 立即退出：watcher 处理完一块盘会紧接着处理
+# 下一块（相机内置存储与 SD 卡同时出现），上一实例刚结束、锁尚未释放的瞬间，
+# -n 会让第二块直接退出；而过去这里还 exit 0，watcher 便当成"已处理"记入
+# SEEN，结果是 SD 卡一个文件都没导进，界面却显示"空闲"。
+exec 9>"$LOCK" 2>/dev/null || { log "无法打开锁文件 $LOCK"; exit 1; }
+if ! flock -w 90 9; then
+    log "等待 90 秒仍未取得锁（另一实例仍在运行），本次跳过，稍后重试"
+    exit 75        # EX_TEMPFAIL：告知 watcher 这是可重试的临时失败
+fi
 
 # ---------- 配置 ----------
 get_cfg() {  # key default
@@ -319,8 +327,13 @@ process_part() {
         mkdir -p "$destdir"
         chown "$OWNER_UID:$OWNER_GID" "$destdir" 2>/dev/null
 
+        # 不要用 --ignore-existing：它的语义是"目标存在就跳过"，不看完整性。
+        # 上次传输中断会留下大小不对的半截文件（--partial 会保留），校验因此
+        # 失败、触发重试，而 --ignore-existing 在重试时照样跳过它，永远修不好。
+        # 用 rsync 默认的 quick check（大小 + mtime，mtime 由 -t 保留）：
+        # 完整的文件照样跳过，不完整的会重传，新文件正常传输。
         run_start_bytes=$BYTES
-        exec 8< <( rsync -rt --ignore-existing --partial --no-inc-recursive \
+        exec 8< <( rsync -rt --partial --no-inc-recursive \
                            --info=progress2 --chown="$OWNER_UID:$OWNER_GID" \
                            "${EX[@]}" --files-from="$nlist" --out-format='%i|%n|%l' \
                            "$gl/" "$destdir/" 2>>"$LOG" \
@@ -460,6 +473,14 @@ process_part() {
     if [ "$OWN" = "1" ]; then
         umount "$MP" 2>/dev/null || umount -l "$MP" 2>/dev/null
     fi
+
+    # 校验有异常必须返回非 0。rsync 返回 0 只表示"没有 I/O 错误"，
+    # 不保证每个文件都落到了目标；返回 0 会被 watcher 当作已完成记入 SEEN，
+    # 那批没到位的文件就再也不会重试了。
+    if [ "$BAD" -ne 0 ]; then
+        log "/dev/$DEV 有 $BAD 个文件校验未通过，标记为待重试"
+        return 1
+    fi
     return 0
 }
 
@@ -525,19 +546,24 @@ process_disk() {
 # ---------- 主流程 ----------
 DEV_ARG="${1:-}"
 
+RC_FAIL=0
 if [ -n "$DEV_ARG" ]; then
-    process_disk "$DEV_ARG"
+    process_disk "$DEV_ARG" || RC_FAIL=1
 else
     FOUND=0
     for blk in /sys/block/sd*; do
         [ -d "$blk" ] || continue
         [ "$(cat "$blk/removable" 2>/dev/null)" = "1" ] || continue
         FOUND=1
-        process_disk "$(basename "$blk")"
+        process_disk "$(basename "$blk")" || RC_FAIL=1
     done
     [ "$FOUND" = "0" ] && log "未发现可移动 USB 设备"
 fi
 
 set_status false idle "" "" 0 0
 log "==== 任务结束 用时 $(( $(date +%s) - START_TS ))s ===="
+if [ "$RC_FAIL" -ne 0 ]; then
+    log "本次有分区未完成导入，交由 watcher 稍后重试"
+    exit 1
+fi
 exit 0

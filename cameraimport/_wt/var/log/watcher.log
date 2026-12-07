@@ -1,0 +1,13 @@
+2026-12-07 20:55:15 [watcher] 启动，轮询间隔 3s
+2026-12-07 20:55:15 [watcher] 发现可移动设备 /dev/sdg，开始导入
+2026-12-07 20:55:15 [watcher]   [stub] import sdg -> rc=0
+2026-12-07 20:55:15 [watcher] /dev/sdg 处理结束
+2026-12-07 20:55:15 [watcher] 发现可移动设备 /dev/sdh，开始导入
+2026-12-07 20:55:15 [watcher]   [stub] import sdh -> rc=1
+2026-12-07 20:55:15 [watcher] /dev/sdh 导入未完成（退出码 1），第 1/3 次，下轮重试
+2026-12-07 20:55:16 [watcher] 发现可移动设备 /dev/sdh，开始导入
+2026-12-07 20:55:16 [watcher]   [stub] import sdh -> rc=1
+2026-12-07 20:55:16 [watcher] /dev/sdh 导入未完成（退出码 1），第 2/3 次，下轮重试
+2026-12-07 20:55:16 [watcher] 发现可移动设备 /dev/sdh，开始导入
+2026-12-07 20:55:16 [watcher]   [stub] import sdh -> rc=1
+2026-12-07 20:55:16 [watcher] /dev/sdh 连续失败 3 次（退出码 1），本次不再重试，拔插设备可重新触发

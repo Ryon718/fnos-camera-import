@@ -32,6 +32,16 @@ OUT = sys.argv[1] if len(sys.argv) > 1 else "cameraimport.fpk"
 KEY_WIDTH = 22                  # fnpack 的 manifest 对齐宽度
 INNER_EXTRA = ["config"]        # fnpack 除 app/ 之外还会塞进 app.tgz 的目录
 
+# 不能进包的东西。__pycache__ 尤其危险：只要在打包前跑过一次 py_compile
+# 或起过一次服务，它就会出现，而且会被原样打进 app.tgz（几十 KB 的垃圾，
+# 还会让包体积每次都不一样）。靠"记得手动删"不可靠，这里从源头排除。
+SKIP_NAMES = {"__pycache__", ".DS_Store", ".git", ".gitignore", ".gitattributes"}
+SKIP_SUFFIX = (".pyc", ".pyo", ".swp")
+
+
+def _skip(name):
+    return name in SKIP_NAMES or name.endswith(SKIP_SUFFIX) or name.startswith("._")
+
 
 def mode_for(name, is_dir):
     if is_dir:
@@ -62,6 +72,10 @@ def normalize(data):
 
 def add_path(tar, full, arcname):
     """把一个文件或目录（含子项）加进 tar，权限按规则写死。"""
+    # 入口处就判断：顶层遍历（build_app_tgz 直接 listdir 调进来）不经过
+    # 下面的子项过滤，只在循环里判断会漏掉目录条目本身。
+    if _skip(arcname.rsplit("/", 1)[-1]):
+        return
     is_dir = os.path.isdir(full)
     ti = tar.gettarinfo(full, arcname=arcname)
     ti.mode = mode_for(arcname, is_dir)
@@ -71,6 +85,8 @@ def add_path(tar, full, arcname):
     if is_dir:
         tar.addfile(ti)
         for child in sorted(os.listdir(full)):
+            if _skip(child):
+                continue
             add_path(tar, os.path.join(full, child), arcname + "/" + child)
     else:
         with open(full, "rb") as f:

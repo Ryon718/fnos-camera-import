@@ -3,16 +3,35 @@
 set -u
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 
-for f in "$TRIM_PKGVAR/watcher.pid" "$TRIM_PKGVAR/web.pid"; do
-    [ -r "$f" ] || continue
-    pid=$(head -n 1 "$f" 2>/dev/null | tr -d '[:space:]')
-    [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null
-done
+kill_by_pidfile() {  # 参数：信号
+    local sig="$1" f pid
+    for f in "$TRIM_PKGVAR/watcher.pid" "$TRIM_PKGVAR/web.pid"; do
+        [ -r "$f" ] || continue
+        pid=$(head -n 1 "$f" 2>/dev/null | tr -d '[:space:]')
+        [ -n "$pid" ] && kill "-$sig" "$pid" 2>/dev/null
+    done
+}
+
+kill_by_cmdline() {  # 参数：信号
+    # pid 文件可能已经丢失（异常退出、升级时目录被重建），这时只靠 pid 文件
+    # 什么也杀不到。而 watcher 是 nohup 起的孤儿进程，父进程退出后照样在跑，
+    # 会继续扫 /sys/block，和下一次安装的实例抢同一块卡。
+    # 按启动命令的完整路径匹配，只命中本应用的进程。
+    local sig="$1" p
+    for p in $(pgrep -f "$TRIM_APPDEST/watcher.sh" 2>/dev/null) \
+             $(pgrep -f "$TRIM_APPDEST/server.py" 2>/dev/null); do
+        [ "$p" = "$$" ] && continue
+        kill "-$sig" "$p" 2>/dev/null
+    done
+}
+
+kill_by_pidfile TERM
+kill_by_cmdline TERM
 sleep 1
+kill_by_pidfile KILL
+kill_by_cmdline KILL
+
 for f in "$TRIM_PKGVAR/watcher.pid" "$TRIM_PKGVAR/web.pid"; do
-    [ -r "$f" ] || continue
-    pid=$(head -n 1 "$f" 2>/dev/null | tr -d '[:space:]')
-    [ -n "$pid" ] && kill -KILL "$pid" 2>/dev/null
     rm -f "$f"
 done
 

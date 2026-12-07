@@ -101,6 +101,19 @@ stop_process() {
     log_msg "==== 停止 $TRIM_APPNAME ===="
     stop_one "$WATCH_PID" watcher
     stop_one "$WEB_PID" web
+    # 兜底：pid 文件丢失或内容失效时，上面两条会判断"没在运行"而直接返回，
+    # 但 watcher 是 nohup 起的孤儿进程，父进程退出后它仍在跑。残留进程会和
+    # 下次启动的实例同时扫盘、抢同一块卡。这里按启动命令的完整路径再清一次。
+    local left=0
+    for p in $(pgrep -f "$CAM_APPDEST/watcher.sh" 2>/dev/null); do
+        [ "$p" = "$$" ] && continue
+        kill -TERM "$p" 2>/dev/null && left=1
+    done
+    for p in $(pgrep -f "$CAM_APPDEST/server.py" 2>/dev/null); do
+        [ "$p" = "$$" ] && continue
+        kill -TERM "$p" 2>/dev/null && left=1
+    done
+    [ "$left" = "1" ] && log_msg "已清理残留进程（pid 文件缺失的情况）"
     # 收尾：若还有本应用留下的挂载点，一并卸载
     local mp
     for mp in "$CAM_VAR"/stage/sd*; do

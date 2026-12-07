@@ -20,7 +20,20 @@ touch "$TRIGGER" "$NOTIFY_T"
 
 log_msg() { echo "$(date '+%F %T') [watcher] $*" >> "$CAM_VAR/log/watcher.log"; }
 
+# 单例保护。cmd/main 靠 pid 文件判断"是否在运行"，pid 文件一旦丢失或被覆盖
+# （升级、异常退出、CAM_VAR 被清），它就会再起一个 watcher。两个进程同时扫
+# /sys/block、同时调 importer，会抢同一块卡并互相把对方挤出锁。
+# flock 随进程退出自动释放，不依赖 pid 文件，比"查 pid 是否活着"可靠。
+exec 8>"$CAM_VAR/watcher.lock" 2>/dev/null || { log_msg "无法打开 watcher.lock"; exit 1; }
+if ! flock -n 8; then
+    log_msg "已有 watcher 实例在运行（pid $(cat "$CAM_VAR/watcher.pid" 2>/dev/null || echo 未知)），本实例退出"
+    exit 0
+fi
+echo $$ > "$CAM_VAR/watcher.pid"
+
 declare -A SEEN=()
+declare -A FAILS=()
+MAX_FAIL=3          # 连续失败次数上限，避免设备真有故障时每 3 秒刷一次日志
 LAST_TRIG=$(stat -c %Y "$TRIGGER" 2>/dev/null || echo 0)
 LAST_NOTIFY=$(stat -c %Y "$NOTIFY_T" 2>/dev/null || echo 0)
 
@@ -36,17 +49,35 @@ while :; do
         [ -d "$d" ] || continue
         [ "$(cat "$d/removable" 2>/dev/null)" = "1" ] || continue
         pk=$(basename "$d")
-        if [ -z "${SEEN[$pk]:-}" ]; then
+        [ -n "${SEEN[$pk]:-}" ] && continue
+
+        log_msg "发现可移动设备 /dev/$pk，开始导入"
+        if run_import "$pk"; then
             SEEN[$pk]=1
-            log_msg "发现可移动设备 /dev/$pk，开始导入"
-            run_import "$pk"
+            unset "FAILS[$pk]" 2>/dev/null || true
             log_msg "/dev/$pk 处理结束"
+        else
+            rc=$?
+            n=$(( ${FAILS[$pk]:-0} + 1 ))
+            FAILS[$pk]=$n
+            if [ "$n" -ge "$MAX_FAIL" ]; then
+                SEEN[$pk]=1
+                log_msg "/dev/$pk 连续失败 $n 次（退出码 $rc），本次不再重试，拔插设备可重新触发"
+            else
+                log_msg "/dev/$pk 导入未完成（退出码 $rc），第 $n/$MAX_FAIL 次，下轮重试"
+            fi
         fi
     done
 
     # 2) 拔掉的设备从已知集合移除，下次插入会重新处理
     for k in "${!SEEN[@]}"; do
-        [ -d "/sys/block/$k" ] || unset "SEEN[$k]"
+        if [ ! -d "/sys/block/$k" ]; then
+            unset "SEEN[$k]"
+            unset "FAILS[$k]" 2>/dev/null || true
+        fi
+    done
+    for k in "${!FAILS[@]}"; do
+        [ -d "/sys/block/$k" ] || unset "FAILS[$k]" 2>/dev/null || true
     done
 
     # 3) 界面上的「立即导入一次」
