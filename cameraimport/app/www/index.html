@@ -182,11 +182,15 @@
         </select>
       </div>
       <div class="pathrow">
-        <input type="text" id="nWebhook" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/...">
+        <input type="text" id="nWebhook" autocomplete="off" spellcheck="false"
+               placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/...">
         <button class="btn-ghost" onclick="testNotify()">发测试</button>
       </div>
       <div class="pathrow" id="secretRow" style="margin-top:8px;display:none">
-        <input type="text" id="nSecret" placeholder="加签密钥：安全设置里勾了「加签」时才需要填">
+        <input type="password" id="nSecret" autocomplete="new-password" spellcheck="false"
+               oninput="this.dataset.touched='1'"
+               placeholder="加签密钥：安全设置里勾了「加签」时才需要填">
+        <button class="btn-ghost" type="button" id="secretEye" onclick="toggleSecret()">显示</button>
       </div>
       <div class="row">
         <div class="label"><b>导入成功且有新增</b><span>没有任何新素材时不打扰</span></div>
@@ -307,8 +311,7 @@ function renderConfig(){
   const n = CFG.notify || {};
   $("nEnabled").checked = !!n.enabled;
   $("nChannel").value = n.channel || "feishu";
-  $("nWebhook").value = n.webhook || "";
-  $("nSecret").value = n.secret || "";
+  fillNotifyInputs(n);
   $("nOnSuccess").checked = n.on_success !== false;
   $("nOnFailure").checked = n.on_failure !== false;
   $("nOnSkip").checked = !!n.on_skip;
@@ -448,6 +451,28 @@ function syncSecretRow(){
   $("secretRow").style.display = (ch === "feishu" || ch === "dingtalk") ? "flex" : "none";
 }
 
+function fillNotifyInputs(n){
+  n = n || {};
+  // 后端只回打码值：webhook 保留到能认出机器人，secret 完全不给。
+  // secret 留空 + 不标记 touched，保存时提交 null 表示"保持不变"。
+  $("nWebhook").value = n.webhook || "";
+  const sec = $("nSecret");
+  sec.value = "";
+  sec.type = "password";
+  delete sec.dataset.touched;
+  $("secretEye").textContent = "显示";
+  sec.placeholder = n.secret_set
+    ? "已设置加签密钥，留空则不修改"
+    : "加签密钥：安全设置里勾了「加签」时才需要填";
+}
+
+function toggleSecret(){
+  const s = $("nSecret");
+  const show = s.type === "password";
+  s.type = show ? "text" : "password";
+  $("secretEye").textContent = show ? "隐藏" : "显示";
+}
+
 async function save(){
   refreshHints();          // 兜底：任何路径改动后，保存前都重算提示
   const body = {
@@ -463,7 +488,9 @@ async function save(){
       enabled: $("nEnabled").checked,
       channel: $("nChannel").value,
       webhook: $("nWebhook").value.trim(),
-      secret: $("nSecret").value.trim(),
+      // 没碰过 secret 输入框就提交 null：后端据此保留原值。
+      // 提交空串则表示用户主动清空（取消加签）。
+      secret: $("nSecret").dataset.touched === "1" ? $("nSecret").value.trim() : null,
       on_success: $("nOnSuccess").checked,
       on_failure: $("nOnFailure").checked,
       on_skip: $("nOnSkip").checked
@@ -475,7 +502,8 @@ async function save(){
   const r = await fetch("api/config", {
     method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body)
   }).then(r=>r.json());
-  if(r.ok){ CFG = r.config; refreshHints(); toast("已保存"); }
+  // 保存后立刻把输入框刷成后端回的打码值，否则刚粘贴的明文会一直留在页面上
+  if(r.ok){ CFG = r.config; fillNotifyInputs(CFG.notify); refreshHints(); toast("已保存"); }
   else toast(r.error || "保存失败");
   return !!r.ok;
 }

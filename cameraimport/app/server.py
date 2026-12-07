@@ -14,7 +14,7 @@ import socketserver
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse, urlsplit, urlunsplit
 
 ETC = os.environ.get("CAM_ETC", "/var/apps/cameraimport/etc")
 VAR = os.environ.get("CAM_VAR", "/var/apps/cameraimport/var")
@@ -104,6 +104,48 @@ def _clean_notify(raw):
         "on_failure": bool(raw.get("on_failure", True)),
         "on_skip": bool(raw.get("on_skip", False)),
     }
+
+
+# ---------------- 凭据脱敏 ----------------
+# webhook 地址本身就是凭据：飞书的 token 在路径最后一段，企业微信和钉钉在
+# ?key= 参数里，拿到就能往群里发任意消息。secret 更直接，是加签密钥。
+# 这些值过去是原样回传到页面上的：打开设置页、屏幕被别人扫一眼、随手截个图
+# 发群里，凭据就泄了；按 F12 看接口响应也一样。现在改成读接口一律不回明文，
+# 页面只显示打码值，真要修改必须重新粘贴完整值。
+MASK_CHAR = "\u2022"
+MASK = MASK_CHAR * 8
+
+
+def mask_webhook(url):
+    """保留到能认出是哪个机器人，token 部分打码。"""
+    u = str(url or "")
+    if not u:
+        return ""
+    try:
+        p = urlsplit(u)
+    except ValueError:
+        return MASK
+    segs = p.path.split("/")
+    # 凭据要么在路径末段（飞书 hook token），要么在查询串里（企微 key、钉钉
+    # access_token）。有查询串时末段只是 send 这类固定路由，打了码反而让人
+    # 以为地址坏了，所以只打凭据所在的那一处。
+    if not p.query and segs and segs[-1]:
+        last = segs[-1]
+        segs[-1] = (last[:4] + MASK) if len(last) > 4 else MASK
+    return urlunsplit((p.scheme, p.netloc, "/".join(segs), MASK if p.query else "", ""))
+
+
+def public_config(cfg):
+    """给前端的副本，不含任何凭据明文。"""
+    out = json.loads(json.dumps(cfg))
+    src = cfg.get("notify") or {}
+    n = out.get("notify") or {}
+    n["webhook"] = mask_webhook(src.get("webhook", ""))
+    n["webhook_set"] = bool(str(src.get("webhook", "")).strip())
+    n["secret"] = ""
+    n["secret_set"] = bool(str(src.get("secret", "")).strip())
+    out["notify"] = n
+    return out
 
 
 # ---------------- 环境探测 ----------------
@@ -309,7 +351,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/config":
             return self._json({
-                "config": load_config(),
+                "config": public_config(load_config()),
                 "users": list_users(),
                 "volumes": list_volumes(),
             })
@@ -319,7 +361,7 @@ class Handler(BaseHTTPRequestHandler):
                 "status": read_status(),
                 "devices": connected_devices(),
                 "history": read_history(),
-                "config": load_config(),
+                "config": public_config(load_config()),
             })
 
         if path == "/api/log":
@@ -389,13 +431,25 @@ class Handler(BaseHTTPRequestHandler):
                 except (TypeError, ValueError):
                     return self._json({"ok": False, "error": "空间阈值非法"}, 400)
             if "notify" in body:
+                raw = dict(body.get("notify") or {})
+                old = cfg.get("notify") or {}
+                # 前端拿到的是打码值，原样提交回来就说明用户没动过，沿用旧值，
+                # 否则会把 "https://.../hook/ab12••••••••" 当成真地址存进去。
+                if MASK_CHAR in str(raw.get("webhook") or ""):
+                    raw["webhook"] = old.get("webhook", "")
+                if raw.get("webhook") is None:
+                    raw["webhook"] = ""
+                # secret 从不回传，前端没碰过这个框时会提交 null（而不是空串），
+                # 只有 null 才表示"保持不变"；提交空串是用户主动清空。
+                if raw.get("secret") is None:
+                    raw["secret"] = old.get("secret", "")
                 try:
-                    cfg["notify"] = _clean_notify(body["notify"])
+                    cfg["notify"] = _clean_notify(raw)
                 except ValueError as e:
                     return self._json({"ok": False, "error": str(e)}, 400)
             cfg.pop("webhook", None)
             save_config(cfg)
-            return self._json({"ok": True, "config": cfg})
+            return self._json({"ok": True, "config": public_config(cfg)})
 
         if path == "/api/action":
             act = body.get("type")
