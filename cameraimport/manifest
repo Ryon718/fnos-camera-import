@@ -10,4 +10,4 @@ os_min_version=1.2.1202
 desktop_uidir=ui
 desktop_applaunchname=cameraimport.main
 ctl_stop=true
-changelog=修复内置存储与 SD 卡同时接入时，第二块盘被静默跳过且永不重试：watcher 改为仅在导入成功后记入已处理、失败最多重试 3 次；importer 取锁改为等待 90 秒，校验未通过返回非 0；去掉 --ignore-existing，使中断留下的半截文件能在重试中重传修复
+changelog=修复内置存储与 SD 卡同时接入时，第二块盘被静默跳过且永不重试：watcher 改为仅在导入成功后记入已处理、失败最多重试 3 次；importer 取锁改为等待 90 秒，校验未通过返回非 0；去掉 --ignore-existing，使中断留下的半截文件能在重试中重传修复；进程替换的子 shell 不再继承锁描述符，避免锁被滞留

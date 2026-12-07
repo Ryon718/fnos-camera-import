@@ -127,7 +127,7 @@ notify() {  # event KEY=VAL...
         skip)    [ "$N_ON_SKIP" = "true" ]    || return 0 ;;
     esac
     [ -x "$NOTIFY_BIN" ] || { log "通知模块不可执行：$NOTIFY_BIN"; return 0; }
-    "$NOTIFY_BIN" "$ev" "$@" >>"$LOG" 2>&1 || true
+    "$NOTIFY_BIN" "$ev" "$@" 9>&- >>"$LOG" 2>&1 || true
 }
 
 # ---------- 状态 ----------
@@ -333,7 +333,7 @@ process_part() {
         # 用 rsync 默认的 quick check（大小 + mtime，mtime 由 -t 保留）：
         # 完整的文件照样跳过，不完整的会重传，新文件正常传输。
         run_start_bytes=$BYTES
-        exec 8< <( rsync -rt --partial --no-inc-recursive \
+        exec 8< <( exec 9>&-; rsync -rt --partial --no-inc-recursive \
                            --info=progress2 --chown="$OWNER_UID:$OWNER_GID" \
                            "${EX[@]}" --files-from="$nlist" --out-format='%i|%n|%l' \
                            "$gl/" "$destdir/" 2>>"$LOG" \
@@ -408,7 +408,7 @@ process_part() {
         done
         exec 8<&-
         rm -f "$nlist"
-    done < <(awk -F'\t' '{print $1 "\t" $2}' "$PLAN" | sort -u)
+    done < <( exec 9>&-; awk -F'\t' '{print $1 "\t" $2}' "$PLAN" | sort -u )
 
     # 拷贝阶段耗时与实测平均速率（不取 rsync 的估算，用自己记时更准）
     COPY_SECS=$(( $(date +%s) - COPY_START ))
