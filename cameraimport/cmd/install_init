@@ -1,0 +1,22 @@
+#!/bin/bash
+# 安装前检查：依赖是否齐全
+set -u
+
+miss=""
+command -v rsync >/dev/null 2>&1 || miss="$miss rsync"
+
+PY_OK=""
+if command -v python3 >/dev/null 2>&1; then
+    PY_OK=1
+elif command -v python >/dev/null 2>&1 && \
+     python -c 'import sys; sys.exit(0 if sys.version_info.major==3 else 1)' >/dev/null 2>&1; then
+    PY_OK=1
+fi
+[ -n "$PY_OK" ] || miss="$miss python3"
+
+if [ -n "$miss" ]; then
+    echo "缺少依赖：$miss。相机素材自动导入需要 rsync 与 Python 3。" > "$TRIM_TEMP_LOGFILE"
+    exit 1
+fi
+
+exit 0

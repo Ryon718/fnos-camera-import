@@ -1,0 +1,14 @@
+# 构建产物
+*.fpk
+*.fpk.tmp
+dist/
+
+# Python
+__pycache__/
+*.py[cod]
+
+# 本地测试残留（importer/server 冒烟测试会建这些目录）
+_t_*/
+_v_*/
+_s_*/
+_tmp*/

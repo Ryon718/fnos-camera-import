@@ -1,0 +1,14 @@
+{
+  ".url": {
+    "cameraimport.main": {
+      "title": "相机素材自动导入",
+      "icon": "images/icon_{0}.png",
+      "type": "iframe",
+      "protocol": "",
+      "gatewayPrefix": "/app/cameraimport",
+      "gatewaySocket": "app.sock",
+      "url": "/app/cameraimport/",
+      "allUsers": false
+    }
+  }
+}

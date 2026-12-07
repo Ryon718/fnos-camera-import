@@ -1,0 +1,39 @@
+#!/bin/bash
+# 安装完成：初始化配置与运行目录
+set -u
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+
+mkdir -p "$TRIM_PKGVAR/log" "$TRIM_PKGVAR/stage" "$TRIM_PKGETC"
+
+CFG="$TRIM_PKGETC/config.json"
+if [ ! -f "$CFG" ]; then
+    OWNER=1000   # 飞牛首个用户的 uid，界面上可改
+    # 优先落在第一个存储空间的首个用户目录下，与飞牛相册的习惯一致
+    DEST="/vol1/${OWNER}/Photos/Camera"
+    cat > "$CFG" <<JSON
+{
+  "enabled": true,
+  "owner_uid": ${OWNER},
+  "dest_path": "${DEST}",
+  "include_lrf": false,
+  "layout": "month",
+  "delete_source": false,
+  "eject_after": true,
+  "skip_when_low_space": 10,
+  "notify": {
+    "enabled": false,
+    "channel": "feishu",
+    "webhook": "",
+    "secret": "",
+    "on_success": true,
+    "on_failure": true,
+    "on_skip": false
+  }
+}
+JSON
+    chmod 600 "$CFG"
+fi
+
+chmod +x "$TRIM_APPDEST"/*.sh 2>/dev/null
+echo "[$(date '+%F %T')] 安装完成 dest 默认 ${DEST:-已存在配置}" >> "$TRIM_PKGVAR/log/app.log"
+exit 0

@@ -1,0 +1,123 @@
+#!/bin/bash
+# ============================================================
+# 相机素材自动导入 —— 生命周期入口
+#   start : 启动 USB 轮询守护 + Web 界面
+#   stop  : 停止两者
+#   status: 两者都在则为运行中（exit 0），否则 exit 3
+# ============================================================
+set -u
+
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+
+LOG_FILE="${TRIM_PKGVAR}/app.log"
+WATCH_PID="${TRIM_PKGVAR}/watcher.pid"
+WEB_PID="${TRIM_PKGVAR}/web.pid"
+
+export CAM_ETC="${TRIM_PKGETC}"
+export CAM_VAR="${TRIM_PKGVAR}"
+export CAM_APPDEST="${TRIM_APPDEST}"
+export CAM_PORT="${TRIM_SERVICE_PORT:-8199}"
+export CAM_LOG="$LOG_FILE"
+export CAM_SOCKET="${TRIM_APPDEST}/app.sock"
+export CAM_APPNAME="${TRIM_APPNAME:-cameraimport}"
+
+PYBIN=""
+if command -v python3 >/dev/null 2>&1; then
+    PYBIN=python3
+elif command -v python >/dev/null 2>&1 && \
+     python -c 'import sys; sys.exit(0 if sys.version_info.major==3 else 1)' >/dev/null 2>&1; then
+    PYBIN=python
+fi
+
+log_msg() { echo "$(date '+%F %T') - $*" >> "$LOG_FILE"; }
+
+pid_alive() {
+    local pid="$1"
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+read_pid() {  # file
+    [ -r "$1" ] || return 1
+    head -n 1 "$1" 2>/dev/null | tr -d '[:space:]'
+}
+
+check_running() {
+    pid_alive "$(read_pid "$WATCH_PID")" && pid_alive "$(read_pid "$WEB_PID")"
+}
+
+start_process() {
+    if check_running; then
+        log_msg "已在运行，跳过启动"
+        return 0
+    fi
+    mkdir -p "$CAM_VAR" || { echo "无法创建数据目录 $CAM_VAR" > "$TRIM_TEMP_LOGFILE"; exit 1; }
+
+    if [ -z "$PYBIN" ]; then
+        echo "未找到 python3，无法启动服务" > "$TRIM_TEMP_LOGFILE"
+        exit 1
+    fi
+
+    log_msg "==== 启动 $TRIM_APPNAME $TRIM_APPVER ===="
+
+    if ! pid_alive "$(read_pid "$WATCH_PID")"; then
+        nohup "$CAM_APPDEST/watcher.sh" >> "$LOG_FILE" 2>&1 &
+        echo $! > "$WATCH_PID"
+        log_msg "watcher pid=$!"
+    fi
+
+    if ! pid_alive "$(read_pid "$WEB_PID")"; then
+        nohup "$PYBIN" "$CAM_APPDEST/server.py" >> "$LOG_FILE" 2>&1 &
+        echo $! > "$WEB_PID"
+        log_msg "web pid=$! port=$CAM_PORT"
+    fi
+
+    sleep 1
+    if check_running; then
+        return 0
+    fi
+    echo "服务未能正常启动，请查看日志：$LOG_FILE" > "$TRIM_TEMP_LOGFILE"
+    return 1
+}
+
+stop_one() {  # pidfile name
+    local pf="$1" name="$2" pid count=0
+    pid="$(read_pid "$pf")" || { rm -f "$pf"; return 0; }
+    if ! pid_alive "$pid"; then
+        rm -f "$pf"
+        return 0
+    fi
+    log_msg "停止 $name pid=$pid"
+    kill -TERM "$pid" 2>/dev/null
+    while pid_alive "$pid" && [ "$count" -lt 10 ]; do
+        sleep 1
+        count=$((count + 1))
+    done
+    pid_alive "$pid" && kill -KILL "$pid" 2>/dev/null
+    rm -f "$pf"
+    return 0
+}
+
+stop_process() {
+    log_msg "==== 停止 $TRIM_APPNAME ===="
+    stop_one "$WATCH_PID" watcher
+    stop_one "$WEB_PID" web
+    # 收尾：若还有本应用留下的挂载点，一并卸载
+    local mp
+    for mp in "$CAM_VAR"/stage/sd*; do
+        [ -d "$mp" ] || continue
+        umount "$mp" 2>/dev/null && rmdir "$mp" 2>/dev/null
+    done
+    return 0
+}
+
+case "$1" in
+    start)   start_process ;;
+    stop)    stop_process ;;
+    status)
+        if check_running; then exit 0; else exit 3; fi
+        ;;
+    *)
+        echo "未知命令: $1" > "$TRIM_TEMP_LOGFILE"
+        exit 1
+        ;;
+esac

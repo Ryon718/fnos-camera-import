@@ -1,0 +1,13 @@
+appname=cameraimport
+version=1.0.1
+display_name=相机素材自动导入
+desc=相机插上 NAS 的 USB 口就自动备份：按拍摄年月归档进相册，不用拔卡、不开电脑。已在 DJI Osmo Action 5 Pro 实测通过，其它 U 盘模式（非 MTP）+ exFAT/FAT32 + 含 DCIM 目录的相机同样适用。默认不删相机内文件，逐文件校验一致才允许清理；支持飞书、企业微信、钉钉通知。
+platform=all
+source=thirdparty
+maintainer=ryon
+maintainer_url=https://developer.fnnas.com
+os_min_version=1.1.3100
+desktop_uidir=ui
+desktop_applaunchname=cameraimport.main
+ctl_stop=true
+changelog=应用介绍重写：补充「插到 NAS 的 USB 口」的实际用法、写明已实测机型与通用兼容条件；功能无变化

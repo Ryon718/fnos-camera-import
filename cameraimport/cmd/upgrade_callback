@@ -1,0 +1,51 @@
+#!/bin/bash
+# 升级完成：给旧配置补上 notify 段，不覆盖已有设置
+set -u
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+
+CFG="$TRIM_PKGETC/config.json"
+mkdir -p "$TRIM_PKGVAR/log"
+chmod +x "$TRIM_APPDEST"/*.sh 2>/dev/null
+
+[ -f "$CFG" ] || exit 0
+
+PY=""
+command -v python3 >/dev/null 2>&1 && PY=python3
+[ -z "$PY" ] && command -v python >/dev/null 2>&1 && PY=python
+
+[ -n "$PY" ] || exit 0
+
+"$PY" - "$CFG" <<'PYEOF'
+import json, os, sys
+p = sys.argv[1]
+try:
+    d = json.load(open(p, encoding="utf-8"))
+except Exception:
+    raise SystemExit
+changed = False
+if "layout" not in d:
+    d["layout"] = "month"      # 老版本是 <容量-UUID>/DCIM/CAM_001，默认改成按年月
+    changed = True
+if "notify" not in d:
+    old = d.pop("webhook", "")
+    d.pop("webhook", None)
+    d["notify"] = {
+        "enabled": bool(old),
+        "channel": "feishu",
+        "webhook": old if isinstance(old, str) else "",
+        "secret": "",
+        "on_success": True,
+        "on_failure": True,
+        "on_skip": False,
+    }
+    changed = True
+
+if changed:
+    tmp = p + ".tmp"
+    json.dump(d, open(tmp, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+    os.replace(tmp, p)
+    print("config upgraded")
+PYEOF
+
+echo "[$(date '+%F %T')] 升级完成 $TRIM_OLD_APPVER -> $TRIM_APPVER" >> "$TRIM_PKGVAR/log/app.log"
+exit 0

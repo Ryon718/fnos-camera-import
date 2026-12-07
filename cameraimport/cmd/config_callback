@@ -1,0 +1,3 @@
+#!/bin/bash
+# 配置变更后：后端每次请求都重读 config.json，无需重启
+exit 0

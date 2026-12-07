@@ -1,0 +1,549 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>相机素材自动导入</title>
+<style>
+  :root{
+    --bg:#f5f6f8; --card:#fff; --line:#e6e8ec;
+    --text:#1c1f23; --sub:#71767e; --accent:#2f6bff; --ok:#12a150; --warn:#c9791a; --err:#d93a3a;
+    --radius:14px;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);
+    font:14px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+    padding:28px 20px 60px}
+  .wrap{max-width:880px;margin:0 auto}
+  header{display:flex;align-items:center;gap:12px;margin-bottom:20px}
+  header h1{font-size:20px;margin:0;font-weight:600;letter-spacing:.3px}
+  .dot{width:9px;height:9px;border-radius:50%;background:#c2c6cc}
+  .dot.on{background:var(--ok);box-shadow:0 0 0 4px rgba(18,161,80,.14)}
+  .dot.run{background:var(--accent);box-shadow:0 0 0 4px rgba(47,107,255,.16);animation:pulse 1.4s infinite}
+  @keyframes pulse{50%{opacity:.35}}
+  .badge{font-size:12px;color:var(--sub);margin-left:auto}
+
+  .card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:20px 22px;margin-bottom:16px}
+  .card h2{font-size:13px;font-weight:600;color:var(--sub);margin:0 0 16px;letter-spacing:.6px;text-transform:uppercase}
+
+  .row{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:11px 0;border-bottom:1px solid #f2f3f5}
+  .row:last-child{border-bottom:0}
+  .row .label{flex:1}
+  .row .label b{display:block;font-weight:500;font-size:14px}
+  .row .label span{display:block;color:var(--sub);font-size:12.5px;margin-top:2px}
+
+  select,input[type=text],input[type=number]{
+    font:inherit;padding:8px 11px;border:1px solid var(--line);border-radius:9px;
+    background:#fbfbfc;color:var(--text);outline:none;min-width:180px}
+  select:focus,input:focus{border-color:var(--accent);background:#fff}
+  input[type=number]{min-width:90px;width:90px}
+
+  .switch{position:relative;width:46px;height:26px;flex:none}
+  .switch input{opacity:0;width:0;height:0}
+  .slider{position:absolute;inset:0;background:#d5d8de;border-radius:99px;transition:.2s;cursor:pointer}
+  .slider:before{content:"";position:absolute;width:20px;height:20px;left:3px;top:3px;background:#fff;border-radius:50%;transition:.2s;box-shadow:0 1px 3px rgba(0,0,0,.18)}
+  .switch input:checked + .slider{background:var(--accent)}
+  .switch input:checked + .slider:before{transform:translateX(20px)}
+
+  .pathrow{display:flex;gap:8px;width:100%}
+  .pathrow input{flex:1;min-width:0}
+
+  button{font:inherit;border:0;border-radius:9px;padding:9px 16px;cursor:pointer;transition:.15s}
+  .btn-primary{background:var(--accent);color:#fff}
+  .btn-primary:hover{filter:brightness(1.08)}
+  .btn-ghost{background:#eef0f4;color:#3a3f47}
+  .btn-ghost:hover{background:#e3e6eb}
+  .actions{display:flex;gap:10px;margin-top:18px}
+  .actions .spacer{flex:1}
+
+  .stat{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:14px}
+  .stat div{background:#fafbfc;border:1px solid #f0f1f4;border-radius:10px;padding:12px 14px}
+  .stat span{display:block;color:var(--sub);font-size:12px;margin-bottom:4px}
+  .stat b{font-size:15px;font-weight:600}
+  .bar{height:6px;background:#eceef2;border-radius:99px;overflow:hidden;margin-top:10px}
+  .bar i{display:block;height:100%;background:var(--accent);border-radius:99px;transition:width .4s}
+
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{text-align:left;padding:9px 8px;border-bottom:1px solid #f2f3f5}
+  th{color:var(--sub);font-weight:500;font-size:12px}
+  td.mono{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;color:#4a4f57}
+  .empty{color:var(--sub);text-align:center;padding:22px 0;font-size:13px}
+
+  pre{background:#1e2126;color:#d7dbe0;padding:16px;border-radius:10px;overflow:auto;max-height:340px;
+    font:12px/1.65 ui-monospace,Menlo,Consolas,monospace;margin:0}
+  .toast{position:fixed;left:50%;bottom:32px;transform:translate(-50%,20px);opacity:0;
+    background:#1e2126;color:#fff;padding:11px 20px;border-radius:10px;font-size:13px;
+    transition:.25s;pointer-events:none;z-index:99}
+  .toast.show{opacity:1;transform:translate(-50%,0)}
+
+  .modal{position:fixed;inset:0;background:rgba(18,20,24,.45);display:none;align-items:center;justify-content:center;z-index:50}
+  .modal.show{display:flex}
+  .modal .box{background:#fff;border-radius:14px;width:min(520px,92vw);padding:18px 20px;max-height:70vh;display:flex;flex-direction:column}
+  .modal .hd{display:flex;align-items:center;gap:10px;margin-bottom:12px}
+  .modal .hd b{font-size:14px}
+  .modal .path{font-family:ui-monospace,monospace;font-size:12px;color:var(--sub);word-break:break-all}
+  .modal ul{list-style:none;margin:10px 0 0;padding:0;overflow:auto;flex:1}
+  .modal li{padding:9px 10px;border-radius:8px;cursor:pointer;font-size:13.5px}
+  .modal li:hover{background:#f2f5ff;color:var(--accent)}
+  .modal .ft{display:flex;gap:8px;margin-top:14px}
+  .hint{color:var(--sub);font-size:12.5px;margin-top:10px}
+  .danger{color:var(--err)}
+  .sub{padding-left:12px;border-left:2px solid #eef0f4;margin:6px 0 2px}
+  .sub .row{padding:9px 0}
+  .tag{display:inline-block;font-size:11px;padding:1px 7px;border-radius:6px;background:#eef2ff;color:var(--accent);margin-left:6px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="dot" id="dot"></div>
+    <h1>相机素材自动导入</h1>
+    <span class="badge" id="badge">正在读取…</span>
+  </header>
+
+  <div class="card">
+    <h2>运行状态</h2>
+    <div class="stat" id="statBox">
+      <div><span>当前状态</span><b id="stPhase">—</b></div>
+      <div><span>已接入设备</span><b id="stDev">—</b></div>
+      <div><span>本次进度</span><b id="stProg">—</b></div>
+      <div><span>传输速度</span><b id="stSpeed">—</b></div>
+      <div><span>预计剩余</span><b id="stEta">—</b></div>
+      <div><span>目标目录剩余</span><b id="stFree">—</b></div>
+    </div>
+    <div class="bar"><i id="bar" style="width:0%"></i></div>
+  </div>
+
+  <div class="card">
+    <h2>导入设置</h2>
+
+    <div class="row">
+      <div class="label"><b>启用自动导入</b><span>设备接入后自动开始，无需手动操作</span></div>
+      <label class="switch"><input type="checkbox" id="enabled"><span class="slider"></span></label>
+    </div>
+
+    <div class="row">
+      <div class="label"><b>导入到哪个用户</b><span>文件所有者设为该用户；切换时会同步调整目标目录</span></div>
+      <select id="ownerUid"></select>
+    </div>
+
+    <div class="row">
+      <div class="label"><b>目标目录</b><span>飞牛相册里添加这个文件夹即可看到素材</span></div>
+    </div>
+    <div class="pathrow">
+      <input type="text" id="destPath" placeholder="/vol1/1000/Photos/Camera">
+      <button class="btn-ghost" onclick="openBrowser()">浏览</button>
+    </div>
+    <div class="hint danger" id="userHint" style="display:none"></div>
+
+    <div class="row">
+      <div class="label"><b>目录结构</b><span>相机原来的 DCIM/xxx 层级不带过来，文件直接摊在下面</span></div>
+      <select id="layout">
+        <option value="month">按年月 2026-12</option>
+        <option value="day">按日期 2026-12-05</option>
+        <option value="flat">不分子目录</option>
+      </select>
+    </div>
+    <div class="hint" id="layoutHint"></div>
+
+    <div class="row" style="margin-top:8px">
+      <div class="label"><b>同时导入 LRF 代理文件</b><span>低码率预览文件，体积约为正片 1/3；仅手机端预览才需要</span></div>
+      <label class="switch"><input type="checkbox" id="includeLrf"><span class="slider"></span></label>
+    </div>
+
+    <div class="row">
+      <div class="label"><b>导入完成后安全弹出设备</b><span>卸载并从系统移除，相机可直接拔线</span></div>
+      <label class="switch"><input type="checkbox" id="ejectAfter"><span class="slider"></span></label>
+    </div>
+
+    <div class="row">
+      <div class="label"><b class="danger">导入后删除源文件</b><span>从相机的卡上抹除已导入素材，不可恢复，请确认</span></div>
+      <label class="switch"><input type="checkbox" id="deleteSource"><span class="slider"></span></label>
+    </div>
+
+    <div class="row">
+      <div class="label"><b>剩余空间保护</b><span>目标空间低于该值（GB）时跳过导入</span></div>
+      <input type="number" id="minFree" min="0" step="1">
+    </div>
+
+    <div class="row">
+      <div class="label"><b>完成通知</b><span>导入结束后推送到群机器人，手机上就能收到</span></div>
+      <label class="switch"><input type="checkbox" id="nEnabled" onchange="toggleNotify()"><span class="slider"></span></label>
+    </div>
+
+    <div class="sub" id="notifyBox" style="display:none">
+      <div class="row">
+        <div class="label"><b>渠道</b><span>按机器人地址自动识别也可以，这里手动选更稳</span></div>
+        <select id="nChannel" onchange="syncSecretRow()">
+          <option value="feishu">飞书群机器人</option>
+          <option value="wecom">企业微信群机器人</option>
+          <option value="dingtalk">钉钉群机器人</option>
+        </select>
+      </div>
+      <div class="pathrow">
+        <input type="text" id="nWebhook" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/...">
+        <button class="btn-ghost" onclick="testNotify()">发测试</button>
+      </div>
+      <div class="pathrow" id="secretRow" style="margin-top:8px;display:none">
+        <input type="text" id="nSecret" placeholder="加签密钥：安全设置里勾了「加签」时才需要填">
+      </div>
+      <div class="row">
+        <div class="label"><b>导入成功且有新增</b><span>没有任何新素材时不打扰</span></div>
+        <label class="switch"><input type="checkbox" id="nOnSuccess"><span class="slider"></span></label>
+      </div>
+      <div class="row">
+        <div class="label"><b>导入失败</b><span>挂载失败、rsync 报错等</span></div>
+        <label class="switch"><input type="checkbox" id="nOnFailure"><span class="slider"></span></label>
+      </div>
+      <div class="row">
+        <div class="label"><b>因空间不足被跳过</b><span>剩余空间低于上面的阈值时</span></div>
+        <label class="switch"><input type="checkbox" id="nOnSkip"><span class="slider"></span></label>
+      </div>
+    </div>
+
+    <div class="actions">
+      <button class="btn-primary" onclick="save()">保存设置</button>
+      <button class="btn-ghost" onclick="scan()">立即导入一次</button>
+      <div class="spacer"></div>
+      <button class="btn-ghost" onclick="refreshAll(true)">刷新</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>导入记录</h2>
+    <table>
+      <thead><tr><th style="width:150px">时间</th><th style="width:110px">设备</th><th style="width:70px">新增</th><th style="width:96px">均速</th><th>目标</th></tr></thead>
+      <tbody id="histBody"><tr><td colspan="5" class="empty">还没有导入记录</td></tr></tbody>
+    </table>
+    <div class="actions"><div class="spacer"></div><button class="btn-ghost" onclick="clearHistory()">清空记录</button></div>
+  </div>
+
+  <div class="card">
+    <h2>运行日志</h2>
+    <pre id="logBox">加载中…</pre>
+    <div class="hint">最近 200 行，实时刷新间隔 5 秒</div>
+  </div>
+</div>
+
+<div class="modal" id="modal">
+  <div class="box">
+    <div class="hd"><b>选择目录</b><span class="path" id="mPath"></span></div>
+    <ul id="mList"></ul>
+    <div class="ft">
+      <button class="btn-ghost" onclick="chooseCurrent()">选择当前目录</button>
+      <div style="flex:1"></div>
+      <button class="btn-ghost" onclick="closeBrowser()">关闭</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+let CFG = {}, VOLS = [], USERS = [], curBrowse = "/vol1", timer = null, FAST = false;
+
+const $ = id => document.getElementById(id);
+
+function toast(msg){
+  const t = $("toast");
+  t.textContent = msg; t.classList.add("show");
+  clearTimeout(t._h); t._h = setTimeout(()=>t.classList.remove("show"), 2200);
+}
+function fmtSize(n){
+  if(!n) return "0";
+  const u = ["B","KB","MB","GB","TB"];
+  let i = 0; while(n >= 1024 && i < u.length-1){ n /= 1024; i++; }
+  return n.toFixed(n < 10 && i > 1 ? 1 : 0) + u[i];
+}
+function fmtSpeed(n){
+  if(!n) return "—";
+  const u = ["B/s","KB/s","MB/s","GB/s"];
+  let i = 0; while(n >= 1024 && i < u.length-1){ n /= 1024; i++; }
+  return (n < 10 ? n.toFixed(2) : (n < 100 ? n.toFixed(1) : n.toFixed(0))) + u[i];
+}
+function fmtTime(s){ return new Date(s*1000).toLocaleString("zh-CN",{hour12:false}); }
+
+function restartTimer(){
+  // 传输中 2 秒刷新一次，空闲时 5 秒，避免无谓请求
+  if(timer) clearInterval(timer);
+  timer = setInterval(()=>refreshAll(false), FAST ? 2000 : 5000);
+}
+function fmtEta(sec){
+  if(sec === undefined || sec === null || sec === "" || isNaN(sec)) return "—";
+  if(Number(sec) < 0) return "—";          // -1 = 还没拿到第一条进度，属于未知
+  sec = Math.max(0, Math.round(Number(sec)));
+  if(sec === 0) return "即将完成";
+  if(sec >= 3600) return `${Math.floor(sec/3600)} 小时 ${Math.floor(sec%3600/60)} 分`;
+  if(sec >= 60)   return `${Math.floor(sec/60)} 分 ${sec%60} 秒`;
+  return `${sec} 秒`;
+}
+
+async function refreshAll(withConfig){
+  try{
+    if(withConfig){
+      const r = await fetch("api/config").then(r=>r.json());
+      CFG = r.config; USERS = r.users; VOLS = r.volumes;
+      renderConfig();
+    }
+    const s = await fetch("api/status").then(r=>r.json());
+    renderStatus(s);
+    const l = await fetch("api/log?lines=200").then(r=>r.json());
+    const box = $("logBox");
+    box.textContent = l.log || "(暂无日志)";
+    box.scrollTop = box.scrollHeight;
+  }catch(e){ $("badge").textContent = "连接失败"; }
+}
+
+function renderConfig(){
+  $("enabled").checked = !!CFG.enabled;
+  $("includeLrf").checked = !!CFG.include_lrf;
+  $("ejectAfter").checked = !!CFG.eject_after;
+  $("deleteSource").checked = !!CFG.delete_source;
+  $("minFree").value = CFG.skip_when_low_space ?? 10;
+  $("destPath").value = CFG.dest_path || "";
+  $("layout").value = CFG.layout || "month";
+
+  const n = CFG.notify || {};
+  $("nEnabled").checked = !!n.enabled;
+  $("nChannel").value = n.channel || "feishu";
+  $("nWebhook").value = n.webhook || "";
+  $("nSecret").value = n.secret || "";
+  $("nOnSuccess").checked = n.on_success !== false;
+  $("nOnFailure").checked = n.on_failure !== false;
+  $("nOnSkip").checked = !!n.on_skip;
+  toggleNotify();
+
+  const sel = $("ownerUid");
+  sel.innerHTML = "";
+  USERS.forEach(u=>{
+    const o = document.createElement("option");
+    o.value = u.uid;
+    o.textContent = `${u.name}（${u.uid}）`;
+    if(u.uid === CFG.owner_uid) o.selected = true;
+    sel.appendChild(o);
+  });
+
+  sel.addEventListener("change", syncOwnerDest);
+  $("destPath").addEventListener("input", refreshHints);
+  $("layout").addEventListener("change", refreshHints);
+  refreshHints();
+}
+
+function refreshHints(){
+  updateUserHint();
+  updateLayoutHint();
+}
+
+function updateLayoutHint(){
+  const el = $("layoutHint");
+  if(!el) return;
+  const base = ($("destPath").value || "/vol1/1000/Photos/Camera").replace(/\/+$/, "");
+  const v = $("layout").value;
+  const name = "CAM_20261205104117_0001_D.MP4";
+  let sample;
+  if(v === "flat")     sample = `${base}/${name}`;
+  else if(v === "day") sample = `${base}/2026-12-05/${name}`;
+  else                 sample = `${base}/2026-12/${name}`;
+  el.textContent = "实际落盘：" + sample;
+}
+
+function destUidOf(p){
+  const m = String(p || "").match(/^\/vol[0-9]+\/([0-9]+)(\/|$)/);
+  return m ? parseInt(m[1]) : null;
+}
+
+function userLabel(uid){
+  const u = USERS.find(x => x.uid === uid);
+  return u ? u.name : `uid ${uid}`;
+}
+
+function syncOwnerDest(){
+  // 切换用户时把 /vol1/<uid>/ 前缀一起换掉。
+  // 否则会出现「文件摆在 A 的目录里、所有者却是 B」——目录位置和 inode 的 uid
+  // 是两套东西，飞牛文件管理器按目录树摆放，详情页按 uid 显示所有者。
+  const uid = $("ownerUid").value;
+  const p = ($("destPath").value || "").trim();
+  if(/^\/vol[0-9]+\/[0-9]+(\/|$)/.test(p)){
+    $("destPath").value = p.replace(/^(\/vol[0-9]+)\/[0-9]+/, `$1/${uid}`);
+  }
+  refreshHints();
+}
+
+function updateUserHint(){
+  const el = $("userHint");
+  const duid = destUidOf($("destPath").value);
+  const ouid = parseInt($("ownerUid").value || "0");
+  if(duid === null || !ouid || duid === ouid){
+    el.style.display = "none";
+    return;
+  }
+  const a = userLabel(duid), b = userLabel(ouid);
+  el.style.display = "block";
+  el.textContent = `⚠ 目标目录在 ${a} 的目录下，但所有者会设为 ${b}。`
+    + `文件会出现在 ${a} 的文件列表里，占用也算在 ${a} 名下。`
+    + `建议点「浏览」换到 ${b} 自己的目录。`;
+}
+
+function renderStatus(s){
+  const st = s.status || {};
+  const running = !!st.running;
+  $("dot").className = "dot " + (running ? "run" : (CFG.enabled ? "on" : ""));
+  $("badge").textContent = running ? "正在导入" : (CFG.enabled ? "待命中" : "已停用");
+
+  $("stPhase").textContent = running ? (st.phase === "eject" ? "正在弹出设备" : "正在拷贝素材") : "空闲";
+  const dev = (s.devices && s.devices[0]) || null;
+  $("stDev").textContent = dev ? `${dev.name}  ${fmtSize(dev.size)}` : "未检测到";
+  if(running){
+    // 优先用 rsync progress2 的字节级百分比；拿不到时退回文件数估算
+    const pctRaw = Number(st.pct);
+    const pct = (!isNaN(pctRaw) && pctRaw > 0)
+      ? Math.min(100, pctRaw)
+      : (st.total ? Math.min(100, Math.round((st.done||0) * 100 / st.total)) : 0);
+    $("stProg").textContent = st.total
+      ? `${pct}%（${st.done||0}/${st.total}）`
+      : (st.phase === "eject" ? "收尾中" : "准备中");
+    $("bar").style.width = pct + "%";
+    $("stSpeed").textContent = st.speed || "—";
+    $("stEta").textContent = st.phase === "eject" ? "即将完成" : fmtEta(st.eta);
+  }else{
+    $("stProg").textContent = "—";
+    $("bar").style.width = "0%";
+    $("stSpeed").textContent = "—";
+    $("stEta").textContent = "—";
+  }
+
+  const vol = VOLS.find(v => CFG.dest_path && CFG.dest_path.startsWith(v.path));
+  $("stFree").textContent = vol ? fmtSize(vol.free) + " / " + fmtSize(vol.total) : "—";
+
+  if(running !== FAST){ FAST = running; restartTimer(); }
+
+  const tb = $("histBody");
+  const h = s.history || [];
+  if(!h.length){
+    tb.innerHTML = '<tr><td colspan="5" class="empty">还没有导入记录</td></tr>';
+  }else{
+    tb.innerHTML = h.map(r=>`<tr>
+      <td>${fmtTime(r.ts)}</td>
+      <td>${r.tag || r.device || "—"}</td>
+      <td>${r.new_files ?? 0}</td>
+      <td class="mono">${fmtSpeed(r.avg_bps)}</td>
+      <td class="mono">${r.dest || "—"}</td></tr>`).join("");
+  }
+}
+
+function toggleNotify(){
+  $("notifyBox").style.display = $("nEnabled").checked ? "block" : "none";
+  syncSecretRow();
+}
+
+function syncSecretRow(){
+  // 飞书与钉钉支持加签，企微不需要
+  const ch = $("nChannel").value;
+  $("secretRow").style.display = (ch === "feishu" || ch === "dingtalk") ? "flex" : "none";
+}
+
+async function save(){
+  refreshHints();          // 兜底：任何路径改动后，保存前都重算提示
+  const body = {
+    enabled: $("enabled").checked,
+    owner_uid: parseInt($("ownerUid").value || "1000"),
+    dest_path: $("destPath").value.trim(),
+    include_lrf: $("includeLrf").checked,
+    layout: $("layout").value,
+    eject_after: $("ejectAfter").checked,
+    delete_source: $("deleteSource").checked,
+    skip_when_low_space: parseInt($("minFree").value || "0"),
+    notify: {
+      enabled: $("nEnabled").checked,
+      channel: $("nChannel").value,
+      webhook: $("nWebhook").value.trim(),
+      secret: $("nSecret").value.trim(),
+      on_success: $("nOnSuccess").checked,
+      on_failure: $("nOnFailure").checked,
+      on_skip: $("nOnSkip").checked
+    }
+  };
+  if(body.delete_source && !confirm("确认开启「导入后删除源文件」？\n相机卡上已导入的素材会被删除，无法恢复。")) {
+    $("deleteSource").checked = false; body.delete_source = false;
+  }
+  const r = await fetch("api/config", {
+    method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body)
+  }).then(r=>r.json());
+  if(r.ok){ CFG = r.config; refreshHints(); toast("已保存"); }
+  else toast(r.error || "保存失败");
+  return !!r.ok;
+}
+
+async function testNotify(){
+  // 先落盘配置，宿主脚本读的是磁盘上的 config.json
+  if(!await save()) return;
+  if(!$("nWebhook").value.trim()) return toast("先填机器人地址");
+  const r = await fetch("api/action", {
+    method:"POST", headers:{"Content-Type":"application/json"}, body:'{"type":"test_notify"}'
+  }).then(r=>r.json());
+  if(!r.ok) return toast("触发失败");
+  toast("已请求发送，等结果…");
+  setTimeout(async ()=>{
+    try{
+      const d = await fetch("api/notify-log").then(r=>r.json());
+      const lines = (d.log || "").split("\n").filter(x=>x.trim());
+      toast(lines.length ? lines[lines.length-1] : "还没有通知记录");
+    }catch(e){ toast("查不到结果，请看通知日志"); }
+  }, 2600);
+}
+
+async function scan(){
+  const r = await fetch("api/action", {
+    method:"POST", headers:{"Content-Type":"application/json"}, body:'{"type":"scan"}'
+  }).then(r=>r.json());
+  toast(r.ok ? "已触发导入，请看日志" : "触发失败");
+  setTimeout(()=>refreshAll(false), 1200);
+}
+
+async function clearHistory(){
+  if(!confirm("清空所有导入记录？（不影响已导入的文件）")) return;
+  await fetch("api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body:'{"type":"clear_history"}'});
+  refreshAll(false);
+}
+
+async function openBrowser(){
+  $("modal").classList.add("show");
+  const start = $("destPath").value.trim();
+  curBrowse = start && start !== "/" ? start : "/vol1";
+  await loadBrowse(curBrowse);
+}
+function closeBrowser(){ $("modal").classList.remove("show"); }
+
+async function loadBrowse(path){
+  const r = await fetch("api/browse?path=" + encodeURIComponent(path)).then(r=>r.json());
+  curBrowse = r.path;
+  $("mPath").textContent = r.path + (r.error ? "  (" + r.error + ")" : "");
+  const ul = $("mList");
+  ul.innerHTML = "";
+  const parent = document.createElement("li");
+  parent.textContent = "↩ 上一级";
+  parent.onclick = ()=>{
+    const up = r.path.replace(/\/[^/]+$/, "") || "/vol1";
+    loadBrowse(up.startsWith("/vol") ? up : "/vol1");
+  };
+  ul.appendChild(parent);
+  (r.dirs || []).forEach(d=>{
+    const li = document.createElement("li");
+    li.textContent = "📁 " + d;
+    li.onclick = ()=> loadBrowse(r.path.replace(/\/$/,"") + "/" + d);
+    ul.appendChild(li);
+  });
+}
+function chooseCurrent(){
+  $("destPath").value = curBrowse;
+  closeBrowser();
+  refreshHints();          // 程序化改值不会触发 input 事件，提示得手动重算
+}
+
+document.addEventListener("DOMContentLoaded", async ()=>{
+  await refreshAll(true);
+  restartTimer();
+});
+</script>
+</body>
+</html>

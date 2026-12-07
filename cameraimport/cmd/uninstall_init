@@ -1,0 +1,23 @@
+#!/bin/bash
+# 卸载前：确保进程停止（飞牛通常已先 stop，这里兜底）
+set -u
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+
+for f in "$TRIM_PKGVAR/watcher.pid" "$TRIM_PKGVAR/web.pid"; do
+    [ -r "$f" ] || continue
+    pid=$(head -n 1 "$f" 2>/dev/null | tr -d '[:space:]')
+    [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null
+done
+sleep 1
+for f in "$TRIM_PKGVAR/watcher.pid" "$TRIM_PKGVAR/web.pid"; do
+    [ -r "$f" ] || continue
+    pid=$(head -n 1 "$f" 2>/dev/null | tr -d '[:space:]')
+    [ -n "$pid" ] && kill -KILL "$pid" 2>/dev/null
+    rm -f "$f"
+done
+
+for mp in "$TRIM_PKGVAR"/stage/sd*; do
+    [ -d "$mp" ] || continue
+    umount "$mp" 2>/dev/null && rmdir "$mp" 2>/dev/null
+done
+exit 0

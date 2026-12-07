@@ -1,0 +1,492 @@
+#!/usr/bin/env python3
+"""相机素材自动导入 —— 配置后端（仅用标准库，不依赖 pip）
+
+只做四件事：读写配置、浏览目录、展示状态、写触发文件。
+真正的挂载/拷贝/弹出由同目录的 importer.sh 完成（watcher.sh 负责唤起）。
+"""
+import glob
+import ipaddress
+import json
+import os
+import posixpath
+import socket
+import socketserver
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, unquote, urlparse
+
+ETC = os.environ.get("CAM_ETC", "/var/apps/cameraimport/etc")
+VAR = os.environ.get("CAM_VAR", "/var/apps/cameraimport/var")
+APPDEST = os.environ.get("CAM_APPDEST", os.path.dirname(os.path.abspath(__file__)))
+PORT = int(os.environ.get("CAM_PORT") or 8199)
+
+# 统一网关：请求会带 /app/{appname} 前缀，转发到 target/app.sock
+APPNAME = os.environ.get("CAM_APPNAME", "cameraimport")
+PREFIX = "/app/" + APPNAME
+SOCKET_PATH = os.environ.get("CAM_SOCKET", "")
+
+CONFIG_PATH = os.path.join(ETC, "config.json")
+STATUS_PATH = os.path.join(VAR, "status.json")
+HISTORY_PATH = os.path.join(VAR, "history.jsonl")
+LOG_PATH = os.path.join(VAR, "log", "importer.log")
+WATCH_LOG_PATH = os.path.join(VAR, "log", "watcher.log")
+NOTIFY_LOG_PATH = os.path.join(VAR, "log", "notify.log")
+TRIGGER = os.path.join(VAR, "trigger")
+NOTIFY_TRIGGER = os.path.join(VAR, "notify-test")
+
+WWW = os.path.join(APPDEST, "www")
+INDEX = os.path.join(WWW, "index.html")
+
+ALLOW_PREFIX = ("/vol",)
+CHANNELS = ("feishu", "wecom", "dingtalk")
+
+DEFAULT_CONFIG = {
+    "enabled": True,
+    "owner_uid": 1000,
+    "dest_path": "/vol1/1000/Photos/Camera",
+    "include_lrf": False,
+    "layout": "month",
+    "delete_source": False,
+    "eject_after": True,
+    "skip_when_low_space": 10,
+    "notify": {
+        "enabled": False,
+        "channel": "feishu",
+        "webhook": "",
+        "secret": "",
+        "on_success": True,
+        "on_failure": True,
+        "on_skip": False,
+    },
+}
+
+
+# ---------------- 配置 ----------------
+def load_config():
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    if os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                cfg.update(json.load(f))
+        except Exception:
+            pass
+    cfg.setdefault("notify", {})
+    return cfg
+
+
+def save_config(cfg):
+    os.makedirs(ETC, exist_ok=True)
+    tmp = CONFIG_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, CONFIG_PATH)
+    try:
+        os.chmod(CONFIG_PATH, 0o600)
+    except OSError:
+        pass
+
+
+def _clean_notify(raw):
+    raw = raw if isinstance(raw, dict) else {}
+    ch = str(raw.get("channel", "feishu")).strip().lower()
+    if ch not in CHANNELS:
+        ch = "feishu"
+    url = str(raw.get("webhook", "")).strip()
+    if url and not url.startswith(("http://", "https://")):
+        raise ValueError("webhook 必须以 http:// 或 https:// 开头")
+    return {
+        "enabled": bool(raw.get("enabled", False)),
+        "channel": ch,
+        "webhook": url,
+        "secret": str(raw.get("secret", "")).strip(),
+        "on_success": bool(raw.get("on_success", True)),
+        "on_failure": bool(raw.get("on_failure", True)),
+        "on_skip": bool(raw.get("on_skip", False)),
+    }
+
+
+# ---------------- 环境探测 ----------------
+def list_users():
+    """uid>=1000 的普通用户 + /vol*/<uid> 目录补全"""
+    users = {}
+    try:
+        with open("/etc/passwd", "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                parts = line.strip().split(":")
+                if len(parts) < 7:
+                    continue
+                name, _, uid, gid, _, home, _ = parts[:7]
+                try:
+                    uid_i = int(uid)
+                except ValueError:
+                    continue
+                if 1000 <= uid_i < 65534:
+                    users[uid_i] = {"uid": uid_i, "gid": int(gid), "name": name}
+                    users[uid_i]["home"] = home
+    except OSError:
+        pass
+
+    for vol in glob.glob("/vol[0-9]*"):
+        try:
+            entries = os.listdir(vol)
+        except OSError:
+            continue
+        for d in entries:
+            if d.isdigit() and os.path.isdir(os.path.join(vol, d)):
+                uid_i = int(d)
+                users.setdefault(uid_i, {"uid": uid_i, "gid": uid_i, "name": "用户 %d" % uid_i})
+    return sorted(users.values(), key=lambda x: x["uid"])
+
+
+def list_volumes():
+    vols = []
+    for v in sorted(glob.glob("/vol[0-9]*")):
+        try:
+            st = os.statvfs(v)
+            total = st.f_blocks * st.f_frsize
+            free = st.f_bavail * st.f_frsize
+        except OSError:
+            total = free = 0
+        vols.append({"path": v, "label": os.path.basename(v), "total": total, "free": free})
+    return vols
+
+
+def _read_text(path):
+    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+        return f.read().strip()
+
+
+def read_status():
+    if os.path.exists(STATUS_PATH):
+        try:
+            with open(STATUS_PATH, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {"running": False}
+
+
+def read_history(limit=30):
+    if not os.path.exists(HISTORY_PATH):
+        return []
+    out = []
+    try:
+        with open(HISTORY_PATH, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    out.append(json.loads(line))
+                except Exception:
+                    pass
+    except OSError:
+        return []
+    return out[-limit:][::-1]
+
+
+def connected_devices():
+    devs = []
+    for d in glob.glob("/sys/block/sd*"):
+        try:
+            if _read_text(os.path.join(d, "removable")) != "1":
+                continue
+            model = _read_text(os.path.join(d, "device", "model"))
+            size = int(_read_text(os.path.join(d, "size"))) * 512
+            devs.append({"name": os.path.basename(d), "model": model, "size": size})
+        except Exception:
+            continue
+    return devs
+
+
+def tail(path, n):
+    if not os.path.exists(path):
+        return "(暂无日志)"
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            return "".join(f.readlines()[-n:])
+    except Exception as e:
+        return "读取失败: %s" % e
+
+
+# ---------------- HTTP ----------------
+class Handler(BaseHTTPRequestHandler):
+    server_version = "cameraimport/1.0"
+
+    def log_message(self, fmt, *args):
+        # 不往 stderr 刷访问日志，只记录错误
+        pass
+
+    # --- helpers ---
+    def _json(self, obj, code=200):
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _text(self, text, code=200, ctype="text/plain; charset=utf-8"):
+        data = text.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _private_client(self):
+        try:
+            ip = ipaddress.ip_address(self.client_address[0].split("%")[0])
+        except ValueError:
+            return False
+        return ip.is_private or ip.is_loopback
+
+    def _body(self):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return {}
+        if n <= 0 or n > 4 * 1024 * 1024:
+            return {}
+        try:
+            return json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+        except Exception:
+            return {}
+
+    def _guard(self):
+        # 只允许内网访问：本应用以 root 运行，绝不能直接暴露到公网
+        if not self._private_client():
+            self._json({"ok": False, "error": "仅允许内网访问"}, 403)
+            return False
+        return True
+
+    # --- routes ---
+    @staticmethod
+    def _strip(path):
+        """把网关前缀剥掉，让同一套路由既服务 /app/cameraimport/* 也服务 /*
+        返回 (路由路径, 是否经由网关)"""
+        via = path == PREFIX or path.startswith(PREFIX + "/")
+        if path == PREFIX or path == PREFIX + "/":
+            return "/", via
+        if path.startswith(PREFIX + "/"):
+            return path[len(PREFIX):], via
+        return path, via
+
+    def do_GET(self):
+        if not self._guard():
+            return
+        u = urlparse(self.path)
+        path, via_gw = self._strip(u.path)
+        qs = parse_qs(u.query)
+
+        if path in ("/", "/index.html"):
+            if not os.path.exists(INDEX):
+                return self._text("前端文件缺失：%s" % INDEX, 500)
+            try:
+                html = _read_file_text(INDEX)
+            except OSError as e:
+                return self._text("读取失败: %s" % e, 500)
+            # 注入 <base>：前端全部用相对路径请求，端口直连与网关前缀都能对上
+            base = '<base href="%s/">' % (PREFIX if via_gw else "")
+            if "<head>" in html:
+                html = html.replace("<head>", "<head>\n" + base, 1)
+            return self._text(html, 200, "text/html; charset=utf-8")
+
+        if path == "/api/config":
+            return self._json({
+                "config": load_config(),
+                "users": list_users(),
+                "volumes": list_volumes(),
+            })
+
+        if path == "/api/status":
+            return self._json({
+                "status": read_status(),
+                "devices": connected_devices(),
+                "history": read_history(),
+                "config": load_config(),
+            })
+
+        if path == "/api/log":
+            try:
+                lines = max(1, min(2000, int((qs.get("lines") or ["200"])[0])))
+            except ValueError:
+                lines = 200
+            return self._json({"log": tail(LOG_PATH, lines) + "\n--- watcher ---\n" + tail(WATCH_LOG_PATH, 60)})
+
+        if path == "/api/notify-log":
+            return self._json({"log": tail(NOTIFY_LOG_PATH, 100)})
+
+        if path == "/api/browse":
+            raw = (qs.get("path") or ["/vol1"])[0]
+            # URL 路径用 posix 语义，os.path.normpath 在 Windows 上会变成反斜杠
+            p = posixpath.normpath(unquote(raw))
+            if not p.startswith(ALLOW_PREFIX):
+                return self._json({"path": p, "dirs": [], "error": "只能在 /vol 下浏览"}, 400)
+            if not os.path.isdir(p):
+                return self._json({"path": p, "dirs": [], "error": "目录不存在"})
+            try:
+                dirs = sorted(
+                    d for d in os.listdir(p)
+                    if os.path.isdir(os.path.join(p, d)) and not d.startswith(".")
+                )
+            except PermissionError:
+                return self._json({"path": p, "dirs": [], "error": "无权限"})
+            return self._json({"path": p, "dirs": dirs})
+
+        if path == "/api/health":
+            return self._json({"ok": True})
+
+        return self._json({"ok": False, "error": "not found"}, 404)
+
+    def do_POST(self):
+        if not self._guard():
+            return
+        u = urlparse(self.path)
+        path, _ = self._strip(u.path)
+        body = self._body()
+
+        if path == "/api/config":
+            cfg = load_config()
+            if "enabled" in body:
+                cfg["enabled"] = bool(body["enabled"])
+            if "owner_uid" in body:
+                try:
+                    cfg["owner_uid"] = int(body["owner_uid"])
+                except (TypeError, ValueError):
+                    return self._json({"ok": False, "error": "owner_uid 非法"}, 400)
+            if "dest_path" in body:
+                p = str(body["dest_path"]).strip().rstrip("/")
+                if not p.startswith(ALLOW_PREFIX) or ".." in p:
+                    return self._json({"ok": False, "error": "目标目录必须在 /vol 下"}, 400)
+                cfg["dest_path"] = p
+            for key in ("include_lrf", "delete_source", "eject_after"):
+                if key in body:
+                    cfg[key] = bool(body[key])
+            if "layout" in body:
+                v = str(body["layout"]).strip().lower()
+                if v not in ("month", "day", "flat"):
+                    return self._json({"ok": False, "error": "目录布局只能是 month / day / flat"}, 400)
+                cfg["layout"] = v
+            if "skip_when_low_space" in body:
+                try:
+                    cfg["skip_when_low_space"] = max(0, int(body["skip_when_low_space"]))
+                except (TypeError, ValueError):
+                    return self._json({"ok": False, "error": "空间阈值非法"}, 400)
+            if "notify" in body:
+                try:
+                    cfg["notify"] = _clean_notify(body["notify"])
+                except ValueError as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
+            cfg.pop("webhook", None)
+            save_config(cfg)
+            return self._json({"ok": True, "config": cfg})
+
+        if path == "/api/action":
+            act = body.get("type")
+            os.makedirs(VAR, exist_ok=True)
+            if act == "scan":
+                with open(TRIGGER, "w") as f:
+                    f.write(str(int(time.time())))
+                return self._json({"ok": True, "msg": "已触发，几秒后刷新"})
+            if act == "test_notify":
+                with open(NOTIFY_TRIGGER, "w") as f:
+                    f.write(str(int(time.time())))
+                return self._json({"ok": True, "msg": "已请求发送测试消息"})
+            if act == "clear_history":
+                open(HISTORY_PATH, "w").close()
+                return self._json({"ok": True})
+            return self._json({"ok": False, "error": "未知操作"}, 400)
+
+        return self._json({"ok": False, "error": "not found"}, 404)
+
+
+def _read_file_text(path):
+    with open(path, "r", encoding="utf-8") as f:
+        return f.read()
+
+
+# socketserver 的 Unix 系列只在支持 AF_UNIX 的平台上定义（Linux 有，Windows 没有）
+if hasattr(socketserver, "ThreadingUnixStreamServer"):
+
+    class _UnixHTTPServer(socketserver.ThreadingUnixStreamServer):
+        """让 BaseHTTPRequestHandler 跑在 Unix Socket 上（统一网关的接入点）"""
+
+        daemon_threads = True
+        allow_reuse_address = True
+        request_queue_size = 64
+
+        def get_request(self):
+            request, _ = super().get_request()
+            return request, ("127.0.0.1", 0)   # handler 需要一个 client_address 元组
+
+        def server_bind(self):
+            socketserver.UnixStreamServer.server_bind(self)
+            self.server_name = "localhost"
+            self.server_port = 0
+else:
+    _UnixHTTPServer = None
+
+
+def main():
+    os.makedirs(os.path.join(VAR, "log"), exist_ok=True)
+    os.makedirs(ETC, exist_ok=True)
+    if not os.path.exists(CONFIG_PATH):
+        save_config(load_config())
+
+    servers = []
+
+    if SOCKET_PATH and _UnixHTTPServer is not None:
+        try:
+            d = os.path.dirname(SOCKET_PATH)
+            if d:
+                os.makedirs(d, exist_ok=True)
+            if os.path.exists(SOCKET_PATH):
+                os.remove(SOCKET_PATH)
+            u = _UnixHTTPServer(SOCKET_PATH, Handler)
+            try:
+                os.chmod(SOCKET_PATH, 0o666)
+            except OSError:
+                pass
+            servers.append(u)
+            print("listening on unix:%s  (gateway prefix %s)" % (SOCKET_PATH, PREFIX), flush=True)
+        except Exception as e:
+            print("unix socket 监听失败：%s" % e, flush=True)
+    elif SOCKET_PATH:
+        print("当前平台不支持 Unix Socket，跳过网关监听", flush=True)
+
+    # 只监听回环：界面的所有访问都走飞牛网关的 unix socket（含系统登录态校验），
+    # 这里的 TCP 仅用于本机排障（curl 127.0.0.1:8199/api/health），不对局域网暴露。
+    try:
+        t = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+        t.daemon_threads = True
+        servers.append(t)
+        print("listening on 127.0.0.1:%d (loopback only)" % PORT, flush=True)
+    except OSError as e:
+        print("端口 %d 监听失败：%s（不影响网关访问）" % (PORT, e), flush=True)
+
+    if not servers:
+        print("没有任何可用监听方式，退出", flush=True)
+        raise SystemExit(1)
+
+    for s in servers:
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+
+    try:
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        for s in servers:
+            try:
+                s.shutdown()
+                s.server_close()
+            except Exception:
+                pass
+
+
+if __name__ == "__main__":
+    main()
