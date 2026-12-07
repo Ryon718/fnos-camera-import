@@ -346,25 +346,53 @@ process_part() {
     done < "$IDX"
     rm -f "$IDX"
 
+    # rsync 正常中断（TERM）时会把临时文件改名成正式文件名，下次能接着补；
+    # 但如果进程被 SIGKILL —— 拔卡、断电、OOM —— 就会留下 .文件名.XXXXXX 的
+    # 残片。它既不在索引里、也不会被下次传输复用，只是闷声占着磁盘，用户只会
+    # 看到"空间莫名少了几十 GB"。这里只统计并提示，不自动删：判断错了删掉的
+    # 就是素材本身，这个风险不值得冒。
+    if find "$DEST" -type f -name '.*.??????' -print -quit 2>/dev/null | grep -q .; then
+        local ORPH_N ORPH_MB
+        read -r ORPH_N ORPH_MB < <(find "$DEST" -type f -name '.*.??????' -printf '1 %s\n' 2>/dev/null \
+            | awk '{n++; s+=$2} END{printf "%d %d", n+0, s/1048576}')
+        log "提示：目标库有 $ORPH_N 个中断残留的临时文件，合计约 $ORPH_MB MB，确认无用后可手工删除"
+    fi
+
     local PLAN="$STAGE/plan.$$.tsv"
     : > "$PLAN"
-    local full name leaf bucket size SKIP_HAVE=0
+    local full name leaf bucket size SKIP_HAVE=0 REPAIR=0 tgt
     while IFS=$'\t' read -r full size; do
         [ -z "$full" ] && continue
         name="${full##*/}"
         leaf="${full%/*}"
+        bucket=$(file_bucket "$name" "$full")
+        tgt="$DEST/$bucket/$name"
+
+        # 先看「本次应该落到的那个位置」上有没有半截文件。
+        # 这一步不能省：全库索引只看「文件名+大小」，如果库里别处存在一份完整
+        # 副本（比如旧布局目录里那份），索引就会命中、直接跳过，而目标路径上
+        # 那个传到一半的文件永远得不到修复 —— 相册里就是个播不动的残片。
+        # 判断必须在索引之前。
+        if [ -f "$tgt" ] && [ "$(stat -c %s "$tgt" 2>/dev/null)" != "$size" ]; then
+            REPAIR=$((REPAIR + 1))
+            printf '%s\t%s\t%s\t%s\n' "$bucket" "$leaf" "$name" "$size" >> "$PLAN"
+            continue
+        fi
+
         # 库里已有同名且字节数完全相同的文件 → 已导入过，不进本次队列
         if [ -n "${HAVESET["$name|$size"]:-}" ]; then
             SKIP_HAVE=$((SKIP_HAVE + 1))
             continue
         fi
-        bucket=$(file_bucket "$name" "$full")
+
         printf '%s\t%s\t%s\t%s\n' "$bucket" "$leaf" "$name" "$size" >> "$PLAN"
     done < <(find "$MP/DCIM" -type f ! -iname '*.THM' ! -iname '*.DAT' \
                 ${FEX[@]+"${FEX[@]}"} -printf '%p\t%s\n' 2>/dev/null)
 
     [ "$SKIP_HAVE" -gt 0 ] && \
         log "/dev/$DEV 目标库已有 $SKIP_HAVE 个同名同大小文件，跳过（库索引 $HAVE_N 条）"
+    [ "$REPAIR" -gt 0 ] && \
+        log "/dev/$DEV 发现 $REPAIR 个上次未传完的文件，本次接着补（rsync 只传缺失部分）"
 
     local PEND BYTES_TOTAL
     PEND=$(awk 'END{print NR}' "$PLAN")
@@ -412,6 +440,13 @@ process_part() {
         # 失败、触发重试，而 --ignore-existing 在重试时照样跳过它，永远修不好。
         # 用 rsync 默认的 quick check（大小 + mtime，mtime 由 -t 保留）：
         # 完整的文件照样跳过，不完整的会重传，新文件正常传输。
+        #
+        # --no-whole-file 必须显式给。rsync 在"源和目标都是本地路径"时默认开
+        # --whole-file，直接关掉 delta 算法 —— 而相机的 USB 挂载点（/vol00/...）
+        # 和目标目录（/vol1/...）在本机看来都算本地路径。实测：400MB 文件传到
+        # 105MB 时中断，不加这个参数重跑，Matched data 是 0、照样整份重传；
+        # 加上之后 Matched data = 105,216,304，只补传剩下的 314MB。
+        # 相册素材动辄十几 GB，中断一次白传几十 GB，这个差别很大。
         run_start_bytes=$BYTES
         local ncnt nbytes
         read -r ncnt nbytes < <(awk -F'\t' -v b="$gb" -v l="$gl" \
@@ -426,7 +461,7 @@ process_part() {
         # coproc 里开 pipefail，是为了让 wait 拿到 rsync 的退出码而不是 tr 的。
         coproc RSYNC_PIPE {
             set -o pipefail
-            rsync -rt --partial --no-inc-recursive \
+            rsync -rt --partial --no-whole-file --no-inc-recursive \
                   --info=progress2 --chown="$OWNER_UID:$OWNER_GID" \
                   "${EX[@]}" --files-from="$nlist" --out-format='%i|%n|%l' \
                   "$gl/" "$destdir/" 2>>"$LOG" | tr '\r' '\n'
