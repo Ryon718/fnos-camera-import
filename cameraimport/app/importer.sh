@@ -441,7 +441,11 @@ process_part() {
         # 注意：不能用 `IFS='|' read` 之后再判断行内是否含 |，那样 | 已被切走，
         # 判断恒为假（这个坑让 v1.0.2 的计数一直是 0）。整行读入再自己拆。
         while :; do
-            if IFS= read -r -t 2 raw <&"$rfd"; then
+            # 2>/dev/null 不是可选的：coproc 的子进程一退出，bash 就会把那个
+            # fd 关掉，循环最后一次 read 会抛 "Bad file descriptor"。它不影响
+            # 流程（read 返回 1，走下面的 break），但会原样进 importer.log，
+            # 看上去像出错了。
+            if IFS= read -r -t 2 raw <&"$rfd" 2>/dev/null; then
                 :
             else
                 rc_read=$?
