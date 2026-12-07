@@ -100,8 +100,30 @@ stop_one() {  # pidfile name
 stop_process() {
     log_msg "==== 停止 $TRIM_APPNAME ===="
     stop_one "$WATCH_PID" watcher
+
+    # importer 是 watcher 的子进程，杀 watcher 不会带着它走 —— bash 不转发信号。
+    # 它自己带 TERM trap 会把 rsync 一起收掉，所以这里必须先给它发 TERM 并等
+    # 它退干净，顺序反了就会留下一个继续往相册里写的孤儿 rsync。
+    local p n=0
+    for p in $(pgrep -f "$CAM_APPDEST/importer.sh" 2>/dev/null); do
+        [ "$p" = "$$" ] && continue
+        log_msg "停止 importer pid=$p"
+        kill -TERM "$p" 2>/dev/null
+        n=$((n + 1))
+    done
+    if [ "$n" -gt 0 ]; then
+        local w=0
+        while [ "$w" -lt 5 ] && pgrep -f "$CAM_APPDEST/importer.sh" >/dev/null 2>&1; do
+            sleep 1
+            w=$((w + 1))
+        done
+        pgrep -f "$CAM_APPDEST/importer.sh" >/dev/null 2>&1 && \
+            pgrep -f "$CAM_APPDEST/importer.sh" | xargs -r kill -KILL 2>/dev/null
+    fi
+
     stop_one "$WEB_PID" web
-    # 兜底：pid 文件丢失或内容失效时，上面两条会判断"没在运行"而直接返回，
+
+    # 兜底：pid 文件丢失或内容失效时，上面几条会判断"没在运行"而直接返回，
     # 但 watcher 是 nohup 起的孤儿进程，父进程退出后它仍在跑。残留进程会和
     # 下次启动的实例同时扫盘、抢同一块卡。这里按启动命令的完整路径再清一次。
     local left=0
@@ -114,12 +136,23 @@ stop_process() {
         kill -TERM "$p" 2>/dev/null && left=1
     done
     [ "$left" = "1" ] && log_msg "已清理残留进程（pid 文件缺失的情况）"
+
+    # rsync 的 cmdline 里带着 --files-from=$CAM_VAR/stage/list.*.txt，
+    # 用这个路径认人，不会误伤别处的 rsync。
+    for p in $(pgrep -f "$CAM_VAR/stage/list" 2>/dev/null); do
+        [ "$p" = "$$" ] && continue
+        log_msg "清理残留 rsync pid=$p"
+        kill -TERM "$p" 2>/dev/null
+    done
+
     # 收尾：若还有本应用留下的挂载点，一并卸载
     local mp
     for mp in "$CAM_VAR"/stage/sd*; do
         [ -d "$mp" ] || continue
         umount "$mp" 2>/dev/null && rmdir "$mp" 2>/dev/null
     done
+    # 锁目录残留会让下次启动白等 90 秒
+    rm -rf "$CAM_VAR/run.lock.d" 2>/dev/null
     return 0
 }
 

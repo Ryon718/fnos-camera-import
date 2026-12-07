@@ -79,8 +79,28 @@ cleanup_lock() {
     [ "$p" = "$$" ] && rm -rf "$LOCKDIR" 2>/dev/null
     return 0
 }
-trap cleanup_lock EXIT
-trap 'log "收到终止信号，清理后退出"; exit 143' TERM INT
+
+# 被 TERM/INT 打断时，必须连 rsync 一起收掉。
+# bash 不会把信号转发给子进程：脚本一退，coproc 里的 rsync 就变成孤儿，
+# 继续按 38MB/s 往目标目录写，而应用已经"停止"了。用户看到界面空闲、拔卡、
+# 或者卸载重装，都会留下写到一半的文件。
+RSYNC_PID=""
+cleanup_all() {
+    if [ -n "$RSYNC_PID" ]; then
+        pkill -TERM -P "$RSYNC_PID" 2>/dev/null   # 先收 rsync 与 tr
+        kill -TERM "$RSYNC_PID" 2>/dev/null
+        local i
+        for i in 1 2 3; do
+            kill -0 "$RSYNC_PID" 2>/dev/null || break
+            sleep 1
+        done
+        pkill -KILL -P "$RSYNC_PID" 2>/dev/null
+        kill -KILL "$RSYNC_PID" 2>/dev/null
+    fi
+    cleanup_lock
+}
+trap cleanup_all EXIT
+trap 'log "收到终止信号，终止 rsync 后退出"; exit 143' TERM INT
 
 # ---------- 配置 ----------
 get_cfg() {  # key default
@@ -414,6 +434,7 @@ process_part() {
         local RSPID="${RSYNC_PIPE_PID:-}"
         local rfd="${RSYNC_PIPE[0]:-}"
         local rc_read
+        RSYNC_PID="$RSPID"      # 供 trap cleanup_all 收尾
 
         # read 带 -t 2：rsync 在一大批小文件里可能十几秒不吐一行，没有这个超时，
         # while 会一直阻塞，status.json 也就一直是旧值，界面看起来像卡死。
@@ -505,6 +526,7 @@ process_part() {
             RC=1
             log "rsync 未能启动（coproc 无 pid）"
         fi
+        RSYNC_PID=""
         log "rsync 结束 $gl rc=$RC，本次实传 $((BYTES - run_start_bytes)) 字节 / $DONE 个（累计）"
         rm -f "$nlist"
     done < <( awk -F'\t' '{print $1 "\t" $2}' "$PLAN" | sort -u )

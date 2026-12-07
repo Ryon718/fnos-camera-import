@@ -17,9 +17,16 @@ kill_by_cmdline() {  # 参数：信号
     # 什么也杀不到。而 watcher 是 nohup 起的孤儿进程，父进程退出后照样在跑，
     # 会继续扫 /sys/block，和下一次安装的实例抢同一块卡。
     # 按启动命令的完整路径匹配，只命中本应用的进程。
+    #
+    # importer 也必须在这里点名：它是 watcher 的子进程，杀 watcher 不会带着它
+    # 一起走。它自己带 TERM trap 会把 rsync 收掉，但如果先 KILL 它就来不及了，
+    # 结果是卸载完成后 rsync 还在往相册里写，用户完全不知情。
+    # rsync 的 cmdline 里带 --files-from=<var>/stage/list.*.txt，按这个路径认人。
     local sig="$1" p
     for p in $(pgrep -f "$TRIM_APPDEST/watcher.sh" 2>/dev/null) \
-             $(pgrep -f "$TRIM_APPDEST/server.py" 2>/dev/null); do
+             $(pgrep -f "$TRIM_APPDEST/server.py" 2>/dev/null) \
+             $(pgrep -f "$TRIM_APPDEST/importer.sh" 2>/dev/null) \
+             $(pgrep -f "$TRIM_PKGVAR/stage/list" 2>/dev/null); do
         [ "$p" = "$$" ] && continue
         kill "-$sig" "$p" 2>/dev/null
     done
@@ -27,7 +34,9 @@ kill_by_cmdline() {  # 参数：信号
 
 kill_by_pidfile TERM
 kill_by_cmdline TERM
-sleep 1
+# 3 秒：importer 的 TERM trap 要给 rsync 发信号并等它退出，1 秒不够，
+# 上来就 KILL 会把它连同还没收掉的 rsync 一起留下。
+sleep 3
 kill_by_pidfile KILL
 kill_by_cmdline KILL
 

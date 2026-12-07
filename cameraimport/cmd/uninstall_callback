@@ -4,5 +4,7 @@ set -u
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 
 rm -rf "$TRIM_PKGVAR/stage" 2>/dev/null
+rm -rf "$TRIM_PKGVAR/run.lock.d" 2>/dev/null
+rm -f "$TRIM_PKGVAR"/*.pid 2>/dev/null
 echo "[$(date '+%F %T')] 已卸载；相册中的素材未被删除" >> "$TRIM_PKGVAR/log/app.log" 2>/dev/null
 exit 0

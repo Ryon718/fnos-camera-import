@@ -1,5 +1,5 @@
 appname=cameraimport
-version=1.0.4
+version=1.0.5
 display_name=相机素材自动导入
 desc=相机插上 NAS 的 USB 口就自动备份：按拍摄年月归档进相册，不用拔卡、不开电脑。已在 DJI Osmo Action 5 Pro 实测通过，其它 U 盘模式（非 MTP）+ exFAT/FAT32 + 含 DCIM 目录的相机同样适用。默认不删相机内文件，逐文件校验一致才允许清理；支持飞书、企业微信、钉钉通知。
 platform=all
@@ -10,4 +10,4 @@ os_min_version=1.2.1202
 desktop_uidir=ui
 desktop_applaunchname=cameraimport.main
 ctl_stop=true
-changelog=修复导入脚本会在 rsync 尚未结束时提前退出：改用 coproc 取得子进程并 wait 到底，校验、通知、历史记录、安全弹出不再被跳过，也不会留下继续裸跑的 rsync；单实例锁从 flock 改为 mkdir 原子锁，杜绝文件描述符被 fork 继承导致两个 importer 同时写同一目录；界面新增心跳判定，状态超过 90 秒不更新即提示上次导入异常中止，不再一直显示空闲
+changelog=修复停止或卸载应用时不会终止正在进行的导入：importer 是 watcher 的子进程，杀掉 watcher 不会带走它，它拉起的 rsync 会继续往相册写入，用户完全不知情；现在停止流程先给 importer 发 TERM 并等它收掉 rsync，再按实际命令行兜底清理 importer 与残留 rsync，卸载时同样处理，并清掉锁目录避免下次启动空等 90 秒
