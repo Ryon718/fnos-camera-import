@@ -1,5 +1,5 @@
 appname=cameraimport
-version=1.0.8
+version=1.0.9
 display_name=相机素材自动导入
 desc=相机插上 NAS 的 USB 口就自动备份：按拍摄年月归档进相册，不用拔卡、不开电脑。已在 DJI Osmo Action 5 Pro 实测通过，其它 U 盘模式（非 MTP）+ exFAT/FAT32 + 含 DCIM 目录的相机同样适用。默认不删相机内文件，逐文件校验一致才允许清理；支持飞书、企业微信、钉钉通知。
 platform=all
@@ -10,4 +10,4 @@ os_min_version=1.2.1202
 desktop_uidir=ui
 desktop_applaunchname=cameraimport.main
 ctl_stop=true
-changelog=修复传输中断后无法续传：rsync 在源与目标同为本地路径时默认启用 --whole-file、关闭 delta 算法，而相机 USB 挂载点与数据卷在本机看来都是本地路径，实测 400MB 文件传到 105MB 中断，重跑仍整份重传；现在显式加 --no-whole-file，同样场景只补传剩余 314MB。同时修复一个更隐蔽的问题：目标路径上的半截文件会被全库索引跳过（旧布局目录里存在同名完整副本时），残片永远得不到修复；现在先比对目标路径的大小再查索引。另会统计并提示中断残留的临时文件，避免磁盘被悄悄占满
+changelog=修复导入进度永远停在 0%：awk 默认用 %.6g 输出字节数，超过六位有效数字就变成科学计数法（13.7GB 写成 1.3766e+10），bash 的整数比较和算术全部报错，百分比一次都没算出来，日志里还会刷 integer expression expected；改用 printf %.0f，并对结果做纯数字校验。同时给 rsync 输出管道的 tr 加 stdbuf -o0，否则 4KB 块缓冲会把整场传输的进度行憋到结束才吐出。rsync 收尾处补两行日志，区分输出流结束与进程真正退出

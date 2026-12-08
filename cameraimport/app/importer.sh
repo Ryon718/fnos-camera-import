@@ -31,6 +31,15 @@ elif command -v python >/dev/null 2>&1 && \
     PYBIN=python
 fi
 
+# rsync 的进度输出在非 TTY 下全靠 \r 原地刷新，整场传输可能一个换行都没有
+# （实测 60MB 传输 wc -l = 1）。所以要靠 tr 换成 \n 才能逐条 read。
+# 但 tr 的 stdout 是管道时默认 4KB 块缓冲 —— 几十条进度行加起来才几百字节，
+# 于是整场传输脚本一行都收不到，界面首页永远 0%，直到结束才一次性吐出。
+# stdbuf -o0 把 tr 的输出缓冲关掉。实测 80MB@10MBps：不加时 8 条进度全挤在
+# 同一秒出现，加了之后逐秒到达。没有 stdbuf 就退回原样，功能不受影响。
+TRBUF=""
+command -v stdbuf >/dev/null 2>&1 && TRBUF="stdbuf -o0"
+
 # 同一时刻只跑一个实例。
 #
 # v1.0.3 之前用 `exec 9>lock; flock -w 90 9`。这个方案的致命缺陷是锁挂在文件
@@ -397,8 +406,12 @@ process_part() {
     local PEND BYTES_TOTAL
     PEND=$(awk 'END{print NR}' "$PLAN")
     [ -z "$PEND" ] && PEND=0
-    BYTES_TOTAL=$(awk -F'\t' '{s+=$4} END{print s+0}' "$PLAN")
-    [ -z "$BYTES_TOTAL" ] && BYTES_TOTAL=0
+    # 必须用 printf "%.0f"，不能用 print s+0。
+    # awk 的默认输出格式是 %.6g，13.7GB 会变成 "1.3766e+10"，bash 的 [ -gt ]
+    # 和 $(( )) 都不认科学计数法 —— 结果是进度恒为 0%，并且每解析一行进度就报
+    # 一次 "integer expression expected"。实测这个坑让整个进度显示彻底失效。
+    BYTES_TOTAL=$(awk -F'\t' '{s+=$4} END{printf "%.0f", s+0}' "$PLAN")
+    case "$BYTES_TOTAL" in ''|*[!0-9]*) BYTES_TOTAL=0 ;; esac
 
     if [ "$PEND" -eq 0 ]; then
         log "/dev/$DEV 无新增素材（源 $TOTAL 个，已全部导入过），跳过"
@@ -449,8 +462,11 @@ process_part() {
         # 相册素材动辄十几 GB，中断一次白传几十 GB，这个差别很大。
         run_start_bytes=$BYTES
         local ncnt nbytes
+        # 同样要 printf "%.0f"：这里以前是 print n+0, s+0，日志里于是出现
+        # 「1 个 / 1.3766e+10 字节」这种读不了的数字。
         read -r ncnt nbytes < <(awk -F'\t' -v b="$gb" -v l="$gl" \
-            '$1==b && $2==l {n++; s+=$4} END{print n+0, s+0}' "$PLAN")
+            '$1==b && $2==l {n++; s+=$4} END{printf "%d %.0f\n", n+0, s+0}' "$PLAN")
+        case "$nbytes" in ''|*[!0-9]*) nbytes=0 ;; esac
         log "rsync 开始 $gl → $destdir（$ncnt 个 / $nbytes 字节）"
 
         # 用 coproc，不用 `exec 8< <( ... )`。
@@ -464,7 +480,7 @@ process_part() {
             rsync -rt --partial --no-whole-file --no-inc-recursive \
                   --info=progress2 --chown="$OWNER_UID:$OWNER_GID" \
                   "${EX[@]}" --files-from="$nlist" --out-format='%i|%n|%l' \
-                  "$gl/" "$destdir/" 2>>"$LOG" | tr '\r' '\n'
+                  "$gl/" "$destdir/" 2>>"$LOG" | $TRBUF tr '\r' '\n'
         }
         local RSPID="${RSYNC_PIPE_PID:-}"
         local rfd="${RSYNC_PIPE[0]:-}"
@@ -559,12 +575,16 @@ process_part() {
         done
         eval "exec ${rfd}<&-" 2>/dev/null
         RC=0
+        # 两行分开记：输出流结束（read 读到 EOF）和 rsync 真正退出是两件事。
+        # 如果只看到第一行、没有第二行，说明脚本在 wait 里被打断了。
+        log "rsync 输出流结束，等待进程退出（pid=${RSPID:-无}）"
         if [ -n "$RSPID" ]; then
             wait "$RSPID" 2>/dev/null || RC=$?
         else
             RC=1
             log "rsync 未能启动（coproc 无 pid）"
         fi
+        log "rsync 进程已退出 rc=$RC"
         RSYNC_PID=""
         log "rsync 结束 $gl rc=$RC，本次实传 $((BYTES - run_start_bytes)) 字节 / $DONE 个（累计）"
         rm -f "$nlist"
