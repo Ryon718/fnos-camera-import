@@ -14,13 +14,23 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="${1:-$HERE/cameraimport}"
-SIGN_DIR="${SIGN_DIR:-$HOME/fpk-sign}"
-KEY="$SIGN_DIR/developer.key"
-CRT="$SIGN_DIR/developer.crt"
-CSR="$SIGN_DIR/developer.csr"
 
 die() { echo "× $*" >&2; exit 1; }
 ok()  { echo "  ✓ $*"; }
+
+# ---------- 签名材料放哪 ----------
+# 默认 $HOME/fpk-sign。但飞牛上 /home/<用户> 是 root:root 0755，普通用户
+# 连 mkdir 都做不到（家目录下只有 .ssh 是自己能写的），所以创建失败时自动
+# 退到数据卷 /vol<盘>/<uid>/.fpk-sign —— 那是用户自己的卷，权限 700 即可。
+SIGN_DIR="${SIGN_DIR:-$HOME/fpk-sign}"
+if ! mkdir -p "$SIGN_DIR" 2>/dev/null; then
+    SIGN_DIR="/vol1/$(id -u)/.fpk-sign"
+    mkdir -p "$SIGN_DIR" 2>/dev/null || die "无法创建签名目录（$HOME/fpk-sign 与 $SIGN_DIR 都不可写）"
+fi
+chmod 700 "$SIGN_DIR" 2>/dev/null || true
+KEY="$SIGN_DIR/developer.key"
+CRT="$SIGN_DIR/developer.crt"
+CSR="$SIGN_DIR/developer.csr"
 
 # ---------- 前置检查 ----------
 command -v fnpack  >/dev/null 2>&1 || die "缺少 fnpack：curl -o /usr/local/bin/fnpack https://static2.fnnas.com/fnpack/fnpack-1.3.4-linux-amd64 && chmod +x /usr/local/bin/fnpack"
@@ -30,9 +40,6 @@ command -v openssl >/dev/null 2>&1 || die "缺少 openssl（apt install -y opens
 fnpack cert --help >/dev/null 2>&1 || die "当前 fnpack 不支持 cert 子命令，需要换支持签名的版本"
 
 # ---------- 没有签名材料就给出完整指引 ----------
-mkdir -p "$SIGN_DIR"
-chmod 700 "$SIGN_DIR" 2>/dev/null || true
-
 if [ ! -f "$KEY" ] || [ ! -f "$CRT" ]; then
     cat <<EOF
 还没有签名材料。按顺序做这四步（只需一次）：
