@@ -673,6 +673,14 @@ process_part() {
 # ---------- 等分区枚举稳定 ----------
 wait_partitions() {
     local pk="$1" i prev cur stable=0
+    # 相机（DJI 等）常把 exFAT 直接格式化在整盘上（superfloppy，没有分区表），
+    # /sys/block/sdX/ 下不会有 sdX1 这种分区目录。此时「分区数大于 0」的条件
+    # 永远不成立，只能把 20 次循环耗满 —— 实测每次插入白等 20 秒，两块盘 40 秒，
+    # 比一次 200MB 的传输还久。
+    # 整盘本身带文件系统，就说明没有分区可言，直接返回。
+    if [ -n "$(blkid -o value -s TYPE "/dev/$pk" 2>/dev/null)" ]; then
+        return 0
+    fi
     prev=$(ls -1 /sys/block/"$pk"/"$pk"* /sys/block/"$pk"/"${pk}p"* 2>/dev/null | wc -l)
     for i in $(seq 1 20); do
         sleep 1
