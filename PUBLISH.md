@@ -44,7 +44,7 @@ bash sign.sh
 
 ## 三、开发者中心提交
 
-**账号已获批（2026-12-08）**，剩下的是证书和提审。按顺序：
+**账号已获批（2026-12-08），证书已签发并导入成功**（证书 ID `6314543487`，开发者 ID `dev_d8ca3ce77a`，有效期至 2027-12-08）。以下是完整流程，供换机或换证时重做：
 
 1. 生成私钥与 CSR（在飞牛上，私钥不离开这台机器）：
 
@@ -54,6 +54,9 @@ bash sign.sh
      -out developer.csr -subj "/CN=fnOS Development/O=fnOS/OU=P1"
    chmod 600 developer.key
    ```
+
+   ⚠ 飞牛的 `/home/<用户>` 是 `root:root 0755`，普通用户连 mkdir 都不行。建不了就改用
+   `/vol1/$(id -u)/.fpk-sign`（`sign.sh` 已会自动兜底到这个位置）。
 
 2. 登录 https://developer.fnnas.com/console → 证书管理 → 上传 `developer.csr` → 下载签发的证书，存成 `~/fpk-sign/developer.crt`。
 
@@ -150,3 +153,33 @@ bash sign.sh
 每次发版重复：改 `manifest` 的 `version` 和 `changelog` → `bash sign.sh` → 开发者中心上传新版本 → 审核 → 发布。
 
 版本号必须递增，否则解析阶段就会失败。商店的更新说明可以直接用 `manifest` 里的 `changelog`，但建议压成两三条要点，别整段贴。
+
+**证书一年一换**（本次到 2027-12-08）。到期前后新的签名包会被拒绝，需要重新走第三节的 CSR → 签发流程；旧版本已安装的不受影响，但没法再发新版本。
+
+## 八、签名实测记录（2026-12-08）
+
+`fnpack 1.3.4` + 本次证书，在飞牛本机跑通：
+
+```
+Imported developer certificate. You can now package apps with fnpack.
+Packing successfully. The output file cameraimport.fpk can be found in the working directory.
+  ✓ META-INF/signature.json
+  ✓ META-INF/checksums.json
+  ✓ META-INF/developer.crt
+  ✓ cmd/main
+```
+
+包体 84,619 字节，逐项核对：
+
+| 检查项 | 值 |
+|---|---|
+| `manifest` 的 `checksum` | `1a8eea21f186f10c377d130da4f30e5e` |
+| `app.tgz` 实际 MD5 | `1a8eea21f186f10c377d130da4f30e5e` ✓ |
+| `signature.json` 算法 | `RSA-SHA256` |
+| 证书指纹 | `9c27c1ce…`，与开发者中心签发的一致 |
+| 内层所有文件权限 | `755`（Windows 打包常见的 666 问题不再存在） |
+
+两个坑记在这里：`fnpack cert import` 会往 `$HOME/.config` 写证书，家目录不可写就报
+`mkdir /home/admin/.config: permission denied` —— `sign.sh` 现在给它指定自带的 HOME；
+`appcenter-cli install-fpk` 需要 root，admin 身份会 `dial unix /run/trim_app_cgi/rpcbroker: permission denied`，
+只能在 root 终端或应用中心界面装。
