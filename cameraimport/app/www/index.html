@@ -343,7 +343,9 @@ function updateLayoutHint(){
   if(!el) return;
   const base = ($("destPath").value || "/vol1/1000/Photos/Camera").replace(/\/+$/, "");
   const v = $("layout").value;
-  const name = "CAM_20261205104117_0001_D.MP4";
+  // 示例文件名要跟实际导入的对得上。相机自己命名的文件长这样（DJI 系列），
+  // 这里只是展示"按年月落盘是什么样子"，不参与任何逻辑。
+  const name = "DJI_20261205104117_0001_D.MP4";
   let sample;
   if(v === "flat")     sample = `${base}/${name}`;
   else if(v === "day") sample = `${base}/2026-12-05/${name}`;

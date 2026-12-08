@@ -1,5 +1,5 @@
 appname=cameraimport
-version=1.0.11
+version=1.0.12
 display_name=相机素材自动导入
 desc=相机插上 NAS 的 USB 口就自动备份，按拍摄年月归档进相册，不用拔卡、不开电脑。重要：使用前请在相机设置里把 USB 模式设为「文件传输」（U 盘模式），MTP/媒体设备模式不会出现磁盘、无法识别；无人机和手机多为 MTP，请改用读卡器。已在 DJI Osmo Action 5 Pro 实测，其它 U 盘模式 + exFAT/FAT32 + 含 DCIM 目录的设备同样适用。默认不删相机内文件，逐文件校验一致才允许清理；支持飞书、企业微信、钉钉通知。
 platform=all
@@ -10,4 +10,4 @@ os_min_version=1.2.1202
 desktop_uidir=ui
 desktop_applaunchname=cameraimport.main
 ctl_stop=true
-changelog=应用介绍里补上「先把相机 USB 模式设为文件传输」这条前提，避免用户插上没反应；同时消除每次插卡固定空等 20 秒的问题：相机多为整盘 exFAT（superfloppy，无分区表），而等待分区的逻辑要求「分区数大于 0」，条件永远不成立，只能等满 20 次循环。现在先用 blkid 判断整盘是否直接带文件系统，是则立即返回，实测每次插入省 18 秒
+changelog=修正界面「实际落盘」示例里的文件名：一直写成 CAM_20261205104117_0001_D.MP4，是更早版本留下的示例，而实际导入的文件是相机自身命名（如 DJI_20261208103327_0001_D.MP4），容易让用户以为命名规则对不上
