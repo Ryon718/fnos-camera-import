@@ -32,6 +32,12 @@ KEY="$SIGN_DIR/developer.key"
 CRT="$SIGN_DIR/developer.crt"
 CSR="$SIGN_DIR/developer.csr"
 
+# fnpack 会把导入的证书写到 $HOME/.config/fnpack 下。飞牛的家目录不可写（见上），
+# 直接跑会报 "create certificate directory: mkdir /home/admin/.config: permission
+# denied"。这里给它一个自带的、权限收紧的 HOME，只在调用 fnpack 时生效。
+FPK_HOME="${FPK_HOME:-$SIGN_DIR/.home}"
+mkdir -p "$FPK_HOME" 2>/dev/null || die "无法创建 fnpack 配置目录：$FPK_HOME"
+
 # ---------- 前置检查 ----------
 command -v fnpack  >/dev/null 2>&1 || die "缺少 fnpack：curl -o /usr/local/bin/fnpack https://static2.fnnas.com/fnpack/fnpack-1.3.4-linux-amd64 && chmod +x /usr/local/bin/fnpack"
 command -v openssl >/dev/null 2>&1 || die "缺少 openssl（apt install -y openssl）"
@@ -72,15 +78,16 @@ find "$SRC" -type d -exec chmod 755 {} + 2>/dev/null || true
 
 # ---------- 导入证书 ----------
 echo "==> 校验签名证书"
-fnpack cert import -key "$KEY" -crt "$CRT" || die "证书导入失败：私钥与证书不匹配？"
-fnpack cert status || true
+HOME="$FPK_HOME" fnpack cert import -key "$KEY" -crt "$CRT" \
+    || die "证书导入失败。若上面写的是 permission denied，检查 $FPK_HOME 是否可写；若是 mismatch，说明私钥与证书不是一对"
+HOME="$FPK_HOME" fnpack cert status || true
 
 # ---------- 打包 ----------
 echo
 echo "==> 签名打包"
 cd "$HERE"
 rm -f ./*.fpk 2>/dev/null || true
-fnpack build --key "$KEY" --cert "$CRT" --directory "$SRC" || die "fnpack build 失败"
+HOME="$FPK_HOME" fnpack build --key "$KEY" --cert "$CRT" --directory "$SRC" || die "fnpack build 失败"
 
 FPK=$(ls -t ./*.fpk 2>/dev/null | head -1 || true)
 [ -n "$FPK" ] || die "没有生成 .fpk，检查 fnpack 输出"
