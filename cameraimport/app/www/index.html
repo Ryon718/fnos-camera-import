@@ -49,6 +49,10 @@
   .pathrow{display:flex;gap:8px;width:100%}
   .pathrow input{flex:1;min-width:0}
 
+  .hint{margin-top:12px;padding:10px 12px;background:#f7f8fa;border-radius:9px;
+        font-size:12.5px;line-height:1.65;color:var(--sub)}
+  .hint b{color:var(--text);font-weight:500}
+
   button{font:inherit;border:0;border-radius:9px;padding:9px 16px;cursor:pointer;transition:.15s}
   .btn-primary{background:var(--accent);color:#fff}
   .btn-primary:hover{filter:brightness(1.08)}
@@ -113,6 +117,7 @@
       <div><span>目标目录剩余</span><b id="stFree">—</b></div>
     </div>
     <div class="bar"><i id="bar" style="width:0%"></i></div>
+    <div class="hint" id="devHint">插上相机没反应？在相机屏幕「设置 → 传输」里选 <b>U 盘模式</b>（不是实时投屏、不是无线追播），再用相机自带的快充线连到 NAS 的 USB 口。选「仅充电」或 MTP 都不会出现磁盘。</div>
   </div>
 
   <div class="card">
@@ -396,6 +401,13 @@ function renderStatus(s){
   // stale：后端发现 status.json 超过 90 秒没更新，判定上次导入异常中止。
   // 必须比"空闲"更醒目 —— 这种时候相册里可能只拷了一半，用户得知道要重来。
   const stale = !running && st.phase === "stale";
+  // 空闲且没有设备时，把「怎么让相机出现」的提示露出来。第一次用的人十有八九
+  // 卡在相机没切 U 盘模式这一件事上，干等着「未检测到」只会以为应用坏了。
+  const hintEl = $("devHint");
+  if(hintEl){
+    const hasDev = !!(s.devices && s.devices.length);
+    hintEl.style.display = (running || hasDev) ? "none" : "block";
+  }
   $("dot").className = "dot " + (running ? "run" : (stale ? "err" : (CFG.enabled ? "on" : "")));
   $("badge").textContent = running ? "正在导入"
     : (stale ? "上次导入异常中止" : (CFG.enabled ? "待命中" : "已停用"));
@@ -410,8 +422,11 @@ function renderStatus(s){
     const pct = (!isNaN(pctRaw) && pctRaw > 0)
       ? Math.min(100, pctRaw)
       : (st.total ? Math.min(100, Math.round((st.done||0) * 100 / st.total)) : 0);
+    // done 计的是「已经开始传的文件数」，不是已完成数（rsync 的 itemize 行
+    // 在文件开始时就打出来了）。所以写成「第 N/M 个」，避免 32% 却显示 1/1 的歧义。
+    const idx = st.done > 0 ? Math.min(st.done, st.total || st.done) : 1;
     $("stProg").textContent = st.total
-      ? `${pct}%（${st.done||0}/${st.total}）`
+      ? `${pct}%（第 ${idx}/${st.total} 个）`
       : (st.phase === "eject" ? "收尾中" : "准备中");
     $("bar").style.width = pct + "%";
     $("stSpeed").textContent = st.speed || "—";
