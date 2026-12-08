@@ -448,18 +448,22 @@ process_part() {
         mkdir -p "$destdir"
         chown "$OWNER_UID:$OWNER_GID" "$destdir" 2>/dev/null
 
+        # 这里刻意**不加** --no-whole-file（v1.0.8 加过，v1.0.10 撤回）。
+        # 曾经以为本地到本地时 delta 能实现"续传"，实测证明没有收益：
+        #   · delta 只减少"管道上流动的字节"，而这里的管道是本机 pipe，免费；
+        #   · 无论 delta 与否，rsync 都要把源文件从头读一遍（算滚动校验和），
+        #     也要把目标文件整份写出来（匹配到的块是从 basis 复制进临时文件的）。
+        # 实测 13.77GB 带 --no-whole-file：417 秒，起步阶段 min 6.2MB/s（先在读
+        # 3.35GB 的 basis 算校验和）；同一张卡全量直传按 38.5MB/s 只需约 358 秒。
+        # 也就是说 delta 让人多等 16%，一个字节都没省在 USB 上。
+        # 中断留下的半截文件照样会被修好：大小不同 → rsync 重新传这一份，
+        # 耗时与 delta 相同，结果完全一致。
+        #
         # 不要用 --ignore-existing：它的语义是"目标存在就跳过"，不看完整性。
         # 上次传输中断会留下大小不对的半截文件（--partial 会保留），校验因此
         # 失败、触发重试，而 --ignore-existing 在重试时照样跳过它，永远修不好。
         # 用 rsync 默认的 quick check（大小 + mtime，mtime 由 -t 保留）：
-        # 完整的文件照样跳过，不完整的会重传，新文件正常传输。
-        #
-        # --no-whole-file 必须显式给。rsync 在"源和目标都是本地路径"时默认开
-        # --whole-file，直接关掉 delta 算法 —— 而相机的 USB 挂载点（/vol00/...）
-        # 和目标目录（/vol1/...）在本机看来都算本地路径。实测：400MB 文件传到
-        # 105MB 时中断，不加这个参数重跑，Matched data 是 0、照样整份重传；
-        # 加上之后 Matched data = 105,216,304，只补传剩下的 314MB。
-        # 相册素材动辄十几 GB，中断一次白传几十 GB，这个差别很大。
+        # 完整的文件照样跳过，不完整的会重传，新文件正常传输。 相册素材动辄十几 GB，中断一次白传几十 GB，这个差别很大。
         run_start_bytes=$BYTES
         local ncnt nbytes
         # 同样要 printf "%.0f"：这里以前是 print n+0, s+0，日志里于是出现
@@ -477,7 +481,7 @@ process_part() {
         # coproc 里开 pipefail，是为了让 wait 拿到 rsync 的退出码而不是 tr 的。
         coproc RSYNC_PIPE {
             set -o pipefail
-            rsync -rt --partial --no-whole-file --no-inc-recursive \
+            rsync -rt --partial --no-inc-recursive \
                   --info=progress2 --chown="$OWNER_UID:$OWNER_GID" \
                   "${EX[@]}" --files-from="$nlist" --out-format='%i|%n|%l' \
                   "$gl/" "$destdir/" 2>>"$LOG" | $TRBUF tr '\r' '\n'
@@ -496,7 +500,9 @@ process_part() {
             # fd 关掉，循环最后一次 read 会抛 "Bad file descriptor"。它不影响
             # 流程（read 返回 1，走下面的 break），但会原样进 importer.log，
             # 看上去像出错了。
-            if IFS= read -r -t 2 raw <&"$rfd" 2>/dev/null; then
+            # 它必须写在 <&"$rfd" 之前：重定向按从左到右生效，<& 先失败的话
+            # 报错会打到"当时"的 stderr 上，后面再静音就来不及了。
+            if IFS= read -r -t 2 raw 2>/dev/null <&"$rfd"; then
                 :
             else
                 rc_read=$?
@@ -695,8 +701,11 @@ process_disk() {
         return 0
     fi
 
+    local tw0 tw
+    tw0=$(date +%s)
     wait_partitions "$PK"
-    log "处理可移动磁盘 /dev/$PK（removable=$REMOVABLE tran=${TRAN:-?}）"
+    tw=$(( $(date +%s) - tw0 ))
+    log "处理可移动磁盘 /dev/$PK（removable=$REMOVABLE tran=${TRAN:-?} 枚举${tw}s）"
 
     local parts part prc=0
     parts=$(lsblk -lnpo NAME "/dev/$PK" 2>/dev/null | tail -n +2)

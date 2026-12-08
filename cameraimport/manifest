@@ -1,5 +1,5 @@
 appname=cameraimport
-version=1.0.9
+version=1.0.10
 display_name=相机素材自动导入
 desc=相机插上 NAS 的 USB 口就自动备份：按拍摄年月归档进相册，不用拔卡、不开电脑。已在 DJI Osmo Action 5 Pro 实测通过，其它 U 盘模式（非 MTP）+ exFAT/FAT32 + 含 DCIM 目录的相机同样适用。默认不删相机内文件，逐文件校验一致才允许清理；支持飞书、企业微信、钉钉通知。
 platform=all
@@ -10,4 +10,4 @@ os_min_version=1.2.1202
 desktop_uidir=ui
 desktop_applaunchname=cameraimport.main
 ctl_stop=true
-changelog=修复导入进度永远停在 0%：awk 默认用 %.6g 输出字节数，超过六位有效数字就变成科学计数法（13.7GB 写成 1.3766e+10），bash 的整数比较和算术全部报错，百分比一次都没算出来，日志里还会刷 integer expression expected；改用 printf %.0f，并对结果做纯数字校验。同时给 rsync 输出管道的 tr 加 stdbuf -o0，否则 4KB 块缓冲会把整场传输的进度行憋到结束才吐出。rsync 收尾处补两行日志，区分输出流结束与进程真正退出
+changelog=撤回 v1.0.8 加的 --no-whole-file：实测 13.77GB 文件带着它跑完用了 417 秒，而同一张卡全量直传按 38.5MB/s 只需约 358 秒，多等约 16% 且一个字节都没省；原因是 delta 只减少管道上的字节（本地 pipe 本来免费），源仍要整读完、目标仍要整份写出。中断留下的半截文件照样会被重新传输修复。同时修掉日志里那行 Bad file descriptor：2>/dev/null 必须写在输入重定向之前才生效；日志新增分区枚举耗时，便于区分等待设备与实际传输
