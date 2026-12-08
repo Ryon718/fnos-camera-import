@@ -1,7 +1,7 @@
 appname=cameraimport
-version=1.0.12
+version=1.0.13
 display_name=相机素材自动导入
-desc=相机插上 NAS 的 USB 口就自动备份，按拍摄年月归档进相册，不用拔卡、不开电脑。重要：使用前请在相机设置里把 USB 模式设为「文件传输」（U 盘模式），MTP/媒体设备模式不会出现磁盘、无法识别；无人机和手机多为 MTP，请改用读卡器。已在 DJI Osmo Action 5 Pro 实测，其它 U 盘模式 + exFAT/FAT32 + 含 DCIM 目录的设备同样适用。默认不删相机内文件，逐文件校验一致才允许清理；支持飞书、企业微信、钉钉通知。
+desc=相机插上 NAS 的 USB 口就自动备份进相册，不拔卡、不开电脑。\n· 相机 USB 模式要先设为「文件传输」，MTP 模式无法识别；无人机、手机请用读卡器\n· USB 2.0 实测约 38MB/s，建议接 USB 3.0 接口，速度可达 100MB/s 以上\n· 默认不删相机内文件，逐文件校验一致才允许清理；支持飞书 / 企业微信 / 钉钉通知\n已在 DJI Osmo Action 5 Pro 实测，其它 U 盘模式 + exFAT/FAT32 + DCIM 目录的设备同样适用。
 platform=all
 source=thirdparty
 maintainer=ryon
@@ -10,4 +10,4 @@ os_min_version=1.2.1202
 desktop_uidir=ui
 desktop_applaunchname=cameraimport.main
 ctl_stop=true
-changelog=修正界面「实际落盘」示例里的文件名：一直写成 CAM_20261205104117_0001_D.MP4，是更早版本留下的示例，而实际导入的文件是相机自身命名（如 DJI_20261208103327_0001_D.MP4），容易让用户以为命名规则对不上
+changelog=应用介绍改成「首句概述 + 三条要点」的分段排版，并补上 USB 2.0 实测约 38MB/s、建议用 USB 3.0 接口的提示
