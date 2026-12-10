@@ -222,7 +222,7 @@
   <div class="card">
     <h2>导入记录</h2>
     <table>
-      <thead><tr><th style="width:150px">时间</th><th style="width:110px">设备</th><th style="width:70px">新增</th><th style="width:96px">均速</th><th>目标</th></tr></thead>
+      <thead><tr><th style="width:150px">时间</th><th style="width:150px">设备</th><th style="width:70px">新增</th><th style="width:96px">均速</th><th>目标</th></tr></thead>
       <tbody id="histBody"><tr><td colspan="5" class="empty">还没有导入记录</td></tr></tbody>
     </table>
     <div class="actions"><div class="spacer"></div><button class="btn-ghost" onclick="clearHistory()">清空记录</button></div>
@@ -272,6 +272,14 @@ function fmtSpeed(n){
   return (n < 10 ? n.toFixed(2) : (n < 100 ? n.toFixed(1) : n.toFixed(0))) + u[i];
 }
 function fmtTime(s){ return new Date(s*1000).toLocaleString("zh-CN",{hour12:false}); }
+
+// USB 链路速率。同样的相机同样的卡，接 2.0 口只有 480Mbps（实测 38MB/s 上下），
+// 接 3.0 口是 5000Mbps（实测 64MB/s）。直接点出来，省得用户以为应用慢了。
+function fmtLink(v){
+  if(!v || v === "未知") return "";
+  const m = { "480Mbps":"USB 2.0", "5000Mbps":"USB 3.0", "10000Mbps":"USB 3.1" };
+  return m[v] || v;
+}
 
 function restartTimer(){
   // 传输中 2 秒刷新一次，空闲时 5 秒，避免无谓请求
@@ -415,7 +423,9 @@ function renderStatus(s){
   $("stPhase").textContent = running ? (st.phase === "eject" ? "正在弹出设备" : "正在拷贝素材")
     : (stale ? "导入进程已消失，请重新插入设备" : "空闲");
   const dev = (s.devices && s.devices[0]) || null;
-  $("stDev").textContent = dev ? `${dev.name}  ${fmtSize(dev.size)}` : "未检测到";
+  $("stDev").textContent = dev
+    ? `${dev.name}  ${fmtSize(dev.size)}${dev.link ? "  · " + fmtLink(dev.link) : ""}`
+    : "未检测到";
   if(running){
     // 优先用 rsync progress2 的字节级百分比；拿不到时退回文件数估算
     const pctRaw = Number(st.pct);
@@ -450,7 +460,7 @@ function renderStatus(s){
   }else{
     tb.innerHTML = h.map(r=>`<tr>
       <td>${fmtTime(r.ts)}</td>
-      <td>${r.tag || r.device || "—"}</td>
+      <td>${r.tag || r.device || "—"}${r.link ? `<span class="tag">${fmtLink(r.link)}</span>` : ""}</td>
       <td>${r.new_files ?? 0}</td>
       <td class="mono">${fmtSpeed(r.avg_bps)}</td>
       <td class="mono">${r.dest || "—"}</td></tr>`).join("");

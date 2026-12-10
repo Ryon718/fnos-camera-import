@@ -241,6 +241,25 @@ def read_history(limit=30):
     return out[-limit:][::-1]
 
 
+def _usb_speed(block_dir):
+    """/sys/block/sdX 接入的 USB 链路速率（Mbps）。
+
+    /sys/block/sdX/device 是 SCSI 节点，speed 文件在更上层的 USB 设备节点里，
+    逐层往上找第一个带 speed 的目录。相机插在 USB 2.0 口上就只有 480Mbps，
+    传输速度会掉一半 —— 界面上直接显示，用户不用去翻日志猜。
+    """
+    p = os.path.realpath(os.path.join(block_dir, "device"))
+    while p and p != "/":
+        sp = os.path.join(p, "speed")
+        if os.path.isfile(sp):
+            try:
+                return _read_text(sp)
+            except Exception:
+                return ""
+        p = os.path.dirname(p)
+    return ""
+
+
 def connected_devices():
     devs = []
     for d in glob.glob("/sys/block/sd*"):
@@ -249,7 +268,13 @@ def connected_devices():
                 continue
             model = _read_text(os.path.join(d, "device", "model"))
             size = int(_read_text(os.path.join(d, "size"))) * 512
-            devs.append({"name": os.path.basename(d), "model": model, "size": size})
+            sp = _usb_speed(d)
+            devs.append({
+                "name": os.path.basename(d),
+                "model": model,
+                "size": size,
+                "link": (sp + "Mbps") if sp else "",
+            })
         except Exception:
             continue
     return devs

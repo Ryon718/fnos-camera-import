@@ -19,6 +19,14 @@ STAGE="$CAM_VAR/stage"
 NOTIFY_BIN="${CAM_APPDEST}/notify.sh"
 START_TS=$(date +%s)
 
+# 本次处理这块盘时测到的 USB 链路速率（5000Mbps / 480Mbps / 未知）。
+# 写进 status.json 与 history，界面和日志都能看到 —— 用户问「为什么只有 40MB/s」
+# 的时候，一次就能分清是插在 USB 2.0 口上，还是卡本身慢。
+LINK=""
+# 弹出时反查设备名用：本次处理过的分区 UUID（全量），以及磁盘的 sysfs 设备路径
+DISK_UUIDS=""
+CUR_SYSFS=""
+
 mkdir -p "$CAM_VAR/log" "$STAGE"
 
 log() { echo "[$(date '+%F %T')] $*" >> "$LOG"; }
@@ -201,8 +209,30 @@ notify() {  # event KEY=VAL...
 # ---------- 状态 ----------
 # pct/speed/eta 由 rsync 的 progress2 提供，便于界面显示真实速率与剩余时间
 set_status() {  # running phase device tag done total pct speed eta
-    printf '{"running":%s,"phase":"%s","device":"%s","tag":"%s","done":%s,"total":%s,"pct":%s,"speed":"%s","eta":%s,"ts":%s}\n' \
-        "$1" "$2" "$3" "$4" "${5:-0}" "${6:-0}" "${7:-0}" "${8:-}" "${9:-0}" "$(date +%s)" > "$STATUS"
+    printf '{"running":%s,"phase":"%s","device":"%s","tag":"%s","link":"%s","done":%s,"total":%s,"pct":%s,"speed":"%s","eta":%s,"ts":%s}\n' \
+        "$1" "$2" "$3" "$4" "${LINK:-}" "${5:-0}" "${6:-0}" "${7:-0}" "${8:-}" "${9:-0}" "$(date +%s)" > "$STATUS"
+}
+
+# USB 链路速率。排查「为什么这么慢」时第一个要看的就是它：
+# 同一条线同一个卡，接在 USB 2.0 口上是 480Mbps（实测 38MB/s 上下），
+# 接在 3.0 口上是 5000Mbps（实测 64MB/s，裸读 80–85）。
+# /sys/block/sdX/device 是 SCSI 节点，speed 文件在更上层的 USB 设备节点里，
+# 逐层往上找到第一个带 speed 的目录，就是这块盘接入的 USB 设备。
+usb_link() {  # $1=磁盘名 sdb → 5000Mbps / 480Mbps / 未知
+    local d sp
+    d=$(realpath "/sys/block/$1/device" 2>/dev/null) || { printf '未知'; return 0; }
+    while [ -n "$d" ] && [ "$d" != "/" ]; do
+        if [ -r "$d/speed" ]; then
+            sp=$(cat "$d/speed" 2>/dev/null)
+            case "$sp" in
+                ''|*[!0-9.]*) printf '未知' ;;
+                *)            printf '%sMbps' "$sp" ;;
+            esac
+            return 0
+        fi
+        d=$(dirname "$d")
+    done
+    printf '未知'
 }
 
 # "12.34MB/s" / "980.12kB/s" / "1.20GB/s" -> 字节/秒（非法值返回 0）
@@ -315,8 +345,11 @@ process_part() {
         return 0
     fi
 
-    local UUID SIZE TAG
-    UUID=$(blkid -o value -s UUID "/dev/$DEV" 2>/dev/null | head -c 8)
+    local UUIDFULL UUID SIZE TAG
+    UUIDFULL=$(blkid -o value -s UUID "/dev/$DEV" 2>/dev/null)
+    UUID="${UUIDFULL:0:8}"
+    # 记下全量 UUID：弹出时设备名若已变，靠它把这块盘重新认出来
+    [ -n "$UUIDFULL" ] && DISK_UUIDS="${DISK_UUIDS:+$DISK_UUIDS }$UUIDFULL"
     SIZE=$(blockdev --getsize64 "/dev/$DEV" 2>/dev/null)
     TAG="$(( ${SIZE:-0} / 1073741824 ))G-${UUID:-x}"   # 只用于通知里标识设备，不进目录
 
@@ -360,11 +393,14 @@ process_part() {
     # 残片。它既不在索引里、也不会被下次传输复用，只是闷声占着磁盘，用户只会
     # 看到"空间莫名少了几十 GB"。这里只统计并提示，不自动删：判断错了删掉的
     # 就是素材本身，这个风险不值得冒。
-    if find "$DEST" -type f -name '.*.??????' -print -quit 2>/dev/null | grep -q .; then
+    # *.bad 是本版新增的：校验没过（半截/全零）的文件被改名的结果。正常情况下
+    # 源卡再插一次就会重传成功、并顺手把 .bad 删掉；留在库里的 .bad 说明那份
+    # 素材源卡上已经没有了，需要用户自己看一眼再决定。
+    if find "$DEST" -type f \( -name '.*.??????' -o -name '*.bad' \) -print -quit 2>/dev/null | grep -q .; then
         local ORPH_N ORPH_MB
-        read -r ORPH_N ORPH_MB < <(find "$DEST" -type f -name '.*.??????' -printf '1 %s\n' 2>/dev/null \
+        read -r ORPH_N ORPH_MB < <(find "$DEST" -type f \( -name '.*.??????' -o -name '*.bad' \) -printf '1 %s\n' 2>/dev/null \
             | awk '{n++; s+=$2} END{printf "%d %d", n+0, s/1048576}')
-        log "提示：目标库有 $ORPH_N 个中断残留的临时文件，合计约 $ORPH_MB MB，确认无用后可手工删除"
+        log "提示：目标库有 $ORPH_N 个中断残留的临时/异常文件（含 .bad），合计约 $ORPH_MB MB，确认无用后可手工删除"
     fi
 
     local PLAN="$STAGE/plan.$$.tsv"
@@ -421,7 +457,7 @@ process_part() {
         return 0
     fi
 
-    log "开始导入 /dev/$DEV ($TAG)：源 $TOTAL 个，待传 $PEND 个，布局=$LAYOUT，目标=$DEST"
+    log "开始导入 /dev/$DEV ($TAG)：源 $TOTAL 个，待传 $PEND 个，布局=$LAYOUT，链路=$LINK，目标=$DEST"
     set_status true copying "$DEV" "$TAG" 0 "$PEND" 0 "" -1
 
     local DONE=0 BYTES=0 RC=0 raw item rest ilen
@@ -603,34 +639,73 @@ process_part() {
     log "拷贝阶段 ${COPY_SECS}s，平均 $(numfmt --to=iec "$AVG_BPS" 2>/dev/null || echo "$AVG_BPS")B/s，采样 $SPD_CNT 个"
 
     set_status true copying "$DEV" "$TAG" "$DONE" "$PEND" 100 "$LAST_SPEED" 0
-    log "导入结束 /dev/$DEV：传输 $DONE 个文件，rsync rc=$RC"
+    log "导入结束 /dev/$DEV：传输 $DONE 个文件，rsync rc=$RC（链路 $LINK）"
 
-    if [ "$RC" -ne 0 ]; then
-        notify fail "device=$TAG" "reason=rsync 返回 $RC，请查看日志" "dest=$DEST" \
-            "elapsed=$(( $(date +%s) - PART_START ))"
-        printf '{"ts":%s,"device":"%s","tag":"%s","new_files":%s,"total":%s,"dest":"%s","rc":%s}\n' \
-            "$(date +%s)" "$DEV" "$TAG" "$DONE" "$PEND" "$DEST" "$RC" >> "$HISTORY"
-        rm -f "$PLAN"
-        [ "$OWN" = "1" ] && umount "$MP" 2>/dev/null
-        return 1
-    fi
-
-    # 逐文件校验：全部到位且字节数一致，才允许清理源文件
-    local BAD=0 vb vl vn vs vp
+    # ---------- 逐文件校验 ----------
+    # 无论 rsync 返回 0 还是非 0 都要校验。以前 rc≠0 直接 return，跳过了这一段，
+    # 后果是：传输被 I/O 错误打断时，目标目录里留着「字节数已经等于源文件、内容
+    # 却全零」的空壳（rsync 先按大小建文件再往里写）。这类文件下一轮会被库索引
+    # 按「文件名+字节数」判定为已导入，从此永久跳过 —— 相册里就是个播不动的残片，
+    # 而日志里只写着 rc=23，谁也想不到是哪个文件坏了。
+    #
+    # 所以两个维度都看，缺一不可：
+    #   · 字节数 —— 半截文件；
+    #   · mtime  —— rsync 写完最后一个字节才落时间戳（-t）。写满但没来得及落
+    #     时间戳的文件，mtime 是「现在」而不是拍摄时间，靠这一条就能认出来。
+    #     源在 exFAT 上时间戳精度 2 秒，留 2 秒容差抵消取整差异。
+    # 判定为坏的文件改名成 <名字>.bad，不直接删：用户可能开着「传完删源文件」，
+    # 万一是别的原因误判，删掉就等于把素材真毁了。改名后既不命中库索引，
+    # 也还能在文件管理器里手工抢救。
+    local BAD=0 FIXED=0 vb vl vn vs vp dsz mtd mts gap badf
     while IFS=$'\t' read -r vb vl vn vs; do
         [ -z "$vn" ] && continue
         vp="$DEST/$vb/$vn"
         if [ ! -f "$vp" ]; then
             BAD=$((BAD + 1)); log "校验缺失: $vp"
-        elif [ "$(stat -c %s "$vp" 2>/dev/null)" != "$vs" ]; then
-            BAD=$((BAD + 1)); log "校验大小不符: $vp"
+            continue
+        fi
+        badf=0
+        dsz=$(stat -c %s "$vp" 2>/dev/null)
+        if [ "$dsz" != "$vs" ]; then
+            badf=1
+            log "校验大小不符: $vp（目标 ${dsz:-?} / 源 $vs）"
+        else
+            mtd=$(stat -c %Y "$vp" 2>/dev/null)
+            mts=$(stat -c %Y "$vl/$vn" 2>/dev/null)
+            if [ -n "$mtd" ] && [ -n "$mts" ]; then
+                gap=$(( mtd - mts )); [ "$gap" -lt 0 ] && gap=$(( -gap ))
+                if [ "$gap" -gt 2 ]; then
+                    badf=1
+                    log "校验时间戳不符: $vp（与源相差 ${gap}s，未写完）"
+                fi
+            fi
+        fi
+        if [ "$badf" = "1" ]; then
+            BAD=$((BAD + 1))
+            if mv -f "$vp" "$vp.bad" 2>/dev/null; then
+                FIXED=$((FIXED + 1))
+                log "已将未完成的文件改名为 ${vn}.bad，下次插入会重新传输"
+            else
+                log "无法改名 ${vp}.bad，下次插入仍可能被跳过"
+            fi
+        elif [ -f "$vp.bad" ]; then
+            rm -f "$vp.bad" 2>/dev/null    # 这次传完整了，上一轮留下的残件没有价值
         fi
     done < "$PLAN"
 
     if [ "$BAD" -ne 0 ]; then
-        log "校验未通过：$BAD 个文件异常，本次不清理源文件"
+        log "校验未通过：$BAD 个文件异常（已改名 $FIXED 个），本次不清理源文件"
     fi
     rm -f "$PLAN"
+
+    if [ "$RC" -ne 0 ]; then
+        notify fail "device=$TAG（$DEV）" "reason=rsync 返回 $RC，请查看日志" "dest=$DEST" \
+            "bad=$BAD" "elapsed=$(( $(date +%s) - PART_START ))"
+        printf '{"ts":%s,"device":"%s","tag":"%s","link":"%s","new_files":%s,"total":%s,"dest":"%s","rc":%s,"bad":%s}\n' \
+            "$(date +%s)" "$DEV" "$TAG" "$LINK" "$DONE" "$PEND" "$DEST" "$RC" "$BAD" >> "$HISTORY"
+        [ "$OWN" = "1" ] && umount "$MP" 2>/dev/null
+        return 1
+    fi
 
     if [ "$del_src" = "true" ]; then
         if [ "$BAD" -eq 0 ]; then
@@ -647,11 +722,11 @@ process_part() {
     ELAPSED=$(( $(date +%s) - PART_START ))
     FREE_AFTER=$(df -BG --output=avail "$DEST" 2>/dev/null | tail -n1 | tr -dc '0-9')
 
-    printf '{"ts":%s,"device":"%s","tag":"%s","new_files":%s,"total":%s,"dest":"%s","rc":%s,"bytes":%s,"elapsed":%s,"copy_secs":%s,"avg_bps":%s,"max_bps":%s,"min_bps":%s,"layout":"%s"}\n' \
-        "$(date +%s)" "$DEV" "$TAG" "$DONE" "$PEND" "$DEST" "$RC" "$BYTES" \
+    printf '{"ts":%s,"device":"%s","tag":"%s","link":"%s","new_files":%s,"total":%s,"dest":"%s","rc":%s,"bytes":%s,"elapsed":%s,"copy_secs":%s,"avg_bps":%s,"max_bps":%s,"min_bps":%s,"layout":"%s"}\n' \
+        "$(date +%s)" "$DEV" "$TAG" "$LINK" "$DONE" "$PEND" "$DEST" "$RC" "$BYTES" \
         "$ELAPSED" "$COPY_SECS" "$AVG_BPS" "${SPD_MAX:-0}" "${SPD_MIN:-0}" "$LAYOUT" >> "$HISTORY"
 
-    notify success "device=$TAG（$DEV）" "files=$DONE" "bytes=$BYTES" \
+    notify success "device=$TAG（$DEV）" "link=$LINK" "files=$DONE" "bytes=$BYTES" \
         "dest=$DEST" "elapsed=$ELAPSED" "copy_secs=$COPY_SECS" \
         "avg=$AVG_BPS" "max=${SPD_MAX:-0}" "min=${SPD_MIN:-0}" "samples=$SPD_CNT" \
         "free=${FREE_AFTER:-?}" "bad=$BAD" "layout=$LAYOUT"
@@ -696,6 +771,37 @@ wait_partitions() {
     return 0
 }
 
+# 弹出时必须用「当前」的设备名。
+#
+# 相机在传输结束或 USB 链路重置后会重新枚举，块设备名跟着变（实测 sdh → sdi）。
+# 拿开头记下的 $PK 去写 /sys/block/sdh/device/delete 只会得到 No such file，
+# 卡就一直挂在那儿不弹，用户以为应用没反应。
+# 三级兜底：老名字还在就用它；否则按 sysfs 设备路径（同一个 USB 口位置不变）；
+# 再不行按分区 UUID（USB 复位会换 host 号、路径也会变，UUID 不会变）。
+resolve_disk_name() {  # $1=旧名 → 打印当前名字；找不到返回 1
+    local old="$1" n p u
+    [ -d "/sys/block/$old" ] && { printf '%s' "$old"; return 0; }
+    if [ -n "${CUR_SYSFS:-}" ]; then
+        for n in /sys/block/sd*; do
+            [ -d "$n" ] || continue
+            [ "$(realpath "$n/device" 2>/dev/null)" = "$CUR_SYSFS" ] || continue
+            printf '%s' "${n##*/}"; return 0
+        done
+    fi
+    for n in /sys/block/sd*; do
+        [ -d "$n" ] || continue
+        for p in "$n"/"${n##*/}"*; do
+            [ -b "$p" ] || continue
+            u=$(blkid -o value -s UUID "$p" 2>/dev/null)
+            [ -n "$u" ] || continue
+            case " ${DISK_UUIDS:-} " in
+                *" $u "*) printf '%s' "${n##*/}"; return 0 ;;
+            esac
+        done
+    done
+    return 1
+}
+
 # ---------- 整块磁盘 ----------
 process_disk() {
     local PK="$1"
@@ -713,7 +819,9 @@ process_disk() {
     tw0=$(date +%s)
     wait_partitions "$PK"
     tw=$(( $(date +%s) - tw0 ))
-    log "处理可移动磁盘 /dev/$PK（removable=$REMOVABLE tran=${TRAN:-?} 枚举${tw}s）"
+    LINK=$(usb_link "$PK")
+    CUR_SYSFS=$(realpath "/sys/block/$PK/device" 2>/dev/null || true)
+    log "处理可移动磁盘 /dev/$PK（removable=$REMOVABLE tran=${TRAN:-?} 枚举${tw}s 链路=$LINK）"
 
     local parts part prc=0
     parts=$(lsblk -lnpo NAME "/dev/$PK" 2>/dev/null | tail -n +2)
@@ -727,19 +835,30 @@ process_disk() {
         process_part "$(basename "$part")" || prc=1
     done
 
-    if [ "$EJECT" = "true" ]; then
+    # 导入没成功就不弹卡：弹了以后 watcher 的重试和「下次插入会重传」都失去意义，
+    # 用户还得自己拔插一次才知道到底哪儿出了问题。卡留在机器上，日志里能继续查。
+    if [ "$EJECT" = "true" ] && [ "$prc" -eq 0 ]; then
         set_status true eject "" "" 0 0
         sync
-        local p
+        local p NOWPK
         for p in $parts; do
             findmnt -n "$p" >/dev/null 2>&1 && { umount "$p" 2>/dev/null || umount -l "$p" 2>/dev/null; }
         done
         sleep 1
-        if echo 1 > "/sys/block/$PK/device/delete" 2>/dev/null; then
-            log "已安全弹出 /dev/$PK"
+        NOWPK=$(resolve_disk_name "$PK" 2>/dev/null || true)
+        if [ -z "$NOWPK" ]; then
+            log "弹出失败：/dev/$PK 已不在（设备被拔下或未重新枚举）"
         else
-            log "弹出 /dev/$PK 失败（可能被系统挂载服务占用）"
+            [ "$NOWPK" != "$PK" ] && \
+                log "设备名已由 /dev/$PK 变为 /dev/$NOWPK（重新枚举），按新名字弹出"
+            if echo 1 > "/sys/block/$NOWPK/device/delete" 2>/dev/null; then
+                log "已安全弹出 /dev/$NOWPK（链路 $LINK）"
+            else
+                log "弹出 /dev/$NOWPK 失败（可能被系统挂载服务占用）"
+            fi
         fi
+    elif [ "$EJECT" = "true" ]; then
+        log "本次导入未完成，保留 /dev/$PK 不弹出，便于重试与排查"
     fi
     return "$prc"
 }

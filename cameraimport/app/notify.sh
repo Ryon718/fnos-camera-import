@@ -165,6 +165,20 @@ case "$EVENT" in
 速度：$SPD"
         fi
 
+        # 链路速率跟速度放在一起：用户看到「均速 38MB/s」时，下一行就告诉他
+        # 这是 USB 2.0 造成的，不用再猜是不是应用的问题。
+        case "${KV[link]:-}" in
+            480Mbps)   MSG="$MSG
+链路：USB 2.0（480Mbps）" ;;
+            5000Mbps)  MSG="$MSG
+链路：USB 3.0（5Gbps）" ;;
+            10000Mbps) MSG="$MSG
+链路：USB 3.1（10Gbps）" ;;
+            未知|"") ;;
+            *)         MSG="$MSG
+链路：${KV[link]}" ;;
+        esac
+
         MSG="$MSG
 目录：${KV[dest]:-未知}"
         case "${KV[layout]:-}" in
