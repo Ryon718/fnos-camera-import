@@ -405,7 +405,7 @@ process_part() {
 
     local PLAN="$STAGE/plan.$$.tsv"
     : > "$PLAN"
-    local full name leaf bucket size SKIP_HAVE=0 REPAIR=0 tgt
+    local full name leaf bucket size SKIP_HAVE=0 REPAIR=0 tgt tsz tmt smt mgap
     while IFS=$'\t' read -r full size; do
         [ -z "$full" ] && continue
         name="${full##*/}"
@@ -413,15 +413,36 @@ process_part() {
         bucket=$(file_bucket "$name" "$full")
         tgt="$DEST/$bucket/$name"
 
-        # 先看「本次应该落到的那个位置」上有没有半截文件。
-        # 这一步不能省：全库索引只看「文件名+大小」，如果库里别处存在一份完整
-        # 副本（比如旧布局目录里那份），索引就会命中、直接跳过，而目标路径上
-        # 那个传到一半的文件永远得不到修复 —— 相册里就是个播不动的残片。
-        # 判断必须在索引之前。
-        if [ -f "$tgt" ] && [ "$(stat -c %s "$tgt" 2>/dev/null)" != "$size" ]; then
-            REPAIR=$((REPAIR + 1))
-            printf '%s\t%s\t%s\t%s\n' "$bucket" "$leaf" "$name" "$size" >> "$PLAN"
-            continue
+        # 先看「本次应该落到的那个位置」上有没有不对劲的文件。这一步不能省：
+        # 全库索引只看「文件名+大小」，如果库里别处存在一份完整副本（比如旧布局
+        # 目录里那份），索引就会命中、直接跳过，而目标路径上那个坏掉的文件永远
+        # 得不到修复 —— 相册里就是个播不动的残片。判断必须在索引之前。
+        #
+        # 判据有两条，缺一不可：
+        #   · 字节数不同 —— 半截文件；
+        #   · mtime 不同  —— 1.0.16 的真实事故：传输被 USB 读错误打断时，rsync
+        #     留下了字节数与源完全一致、内容却有洞的文件（1.73GB 全尺寸），只是
+        #     没来得及落时间戳。只看大小的旧逻辑认定「已完整」，库里那份从此
+        #     再也不会被修，重新插卡也只是「无新增素材」。现在 mtime 不一致就
+        #     重排队，rsync 的 quick check（大小 + mtime）自然会重传这一份。
+        if [ -f "$tgt" ]; then
+            tsz=$(stat -c %s "$tgt" 2>/dev/null)
+            if [ "$tsz" != "$size" ]; then
+                REPAIR=$((REPAIR + 1))
+                printf '%s\t%s\t%s\t%s\n' "$bucket" "$leaf" "$name" "$size" >> "$PLAN"
+                continue
+            fi
+            tmt=$(stat -c %Y "$tgt" 2>/dev/null)
+            smt=$(stat -c %Y "$full" 2>/dev/null)
+            if [ -n "$tmt" ] && [ -n "$smt" ]; then
+                mgap=$(( tmt - smt )); [ "$mgap" -lt 0 ] && mgap=$(( -mgap ))
+                if [ "$mgap" -gt 2 ]; then
+                    REPAIR=$((REPAIR + 1))
+                    log "/dev/$DEV 目标文件时间戳与源不符（相差 ${mgap}s），按未完成处理：$name"
+                    printf '%s\t%s\t%s\t%s\n' "$bucket" "$leaf" "$name" "$size" >> "$PLAN"
+                    continue
+                fi
+            fi
         fi
 
         # 库里已有同名且字节数完全相同的文件 → 已导入过，不进本次队列
@@ -437,7 +458,7 @@ process_part() {
     [ "$SKIP_HAVE" -gt 0 ] && \
         log "/dev/$DEV 目标库已有 $SKIP_HAVE 个同名同大小文件，跳过（库索引 $HAVE_N 条）"
     [ "$REPAIR" -gt 0 ] && \
-        log "/dev/$DEV 发现 $REPAIR 个上次未传完的文件，本次接着补（rsync 只传缺失部分）"
+        log "/dev/$DEV 发现 $REPAIR 个上次未传完/时间戳不符的文件，本次重传（rsync 按 quick check 判断实传量）"
 
     local PEND BYTES_TOTAL
     PEND=$(awk 'END{print NR}' "$PLAN")
@@ -460,7 +481,7 @@ process_part() {
     log "开始导入 /dev/$DEV ($TAG)：源 $TOTAL 个，待传 $PEND 个，布局=$LAYOUT，链路=$LINK，目标=$DEST"
     set_status true copying "$DEV" "$TAG" 0 "$PEND" 0 "" -1
 
-    local DONE=0 BYTES=0 RC=0 raw item rest ilen
+    local DONE=0 BYTES=0 RC=0 ANYFAIL=0 raw item rest ilen
     local COPY_START COPY_SECS AVG_BPS
     local SPD_MAX="" SPD_MIN="" SPD_CNT=0 bps
     local LAST_SPEED="" last_ts=0 now
@@ -470,7 +491,18 @@ process_part() {
     # 按 (目标子目录, 源子目录) 分组，每组一次 rsync。
     # 源根用叶子目录、文件名只写 basename，rsync 就会把文件平铺到目标下，
     # 不会带出 CAM_001/ 这一层。
-    local gb gl nlist destdir
+    local gb gl nlist destdir rlog sup
+    # 每一组 rsync 单独写一份自己的日志。为什么不从 importer.log 里 grep：
+    # 那是我们自己拼的日志，rsync 的原话（read errors mapping "路径"、xxx failed
+    # verification）是 stderr 原样追加进去的，混着其它输出，边界不稳定。
+    # --log-file 让 rsync 把逐文件的结果单独写干净一份，出错的文件名精确可提取。
+    # 用固定文件名：有 mkdir 锁保证同时只有一个 importer，不会互相踩；下一轮会
+    # 清空重写，出问题还能直接看 $CAM_VAR/stage/rsync.log。
+    rlog="$STAGE/rsync.log"
+    # 被判为「不可信」的文件名，最后统一交给校验环节处理
+    sup="$STAGE/suspect.txt"
+    : > "$rlog"
+    : > "$sup"
     while IFS=$'\t' read -r gb gl; do
         [ -z "$gl" ] && continue
         nlist="$STAGE/list.$$.txt"
@@ -519,6 +551,7 @@ process_part() {
             set -o pipefail
             rsync -rt --partial --no-inc-recursive \
                   --info=progress2 --chown="$OWNER_UID:$OWNER_GID" \
+                  --log-file="$rlog" \
                   "${EX[@]}" --files-from="$nlist" --out-format='%i|%n|%l' \
                   "$gl/" "$destdir/" 2>>"$LOG" | $TRBUF tr '\r' '\n'
         }
@@ -629,6 +662,28 @@ process_part() {
         log "rsync 进程已退出 rc=$RC"
         RSYNC_PID=""
         log "rsync 结束 $gl rc=$RC，本次实传 $((BYTES - run_start_bytes)) 字节 / $DONE 个（累计）"
+
+        # 本组一旦出错就留下永久标记。以前只用最后一组的 RC 决定成败：
+        # 跨月（多组）时，前一组的失败会被后一组的 rc=0 覆盖，整批按成功处理、
+        # 记进 history、还去删源文件。
+        if [ "$RC" -ne 0 ]; then
+            ANYFAIL=1
+            # rsync 自己点了名，就别猜。从它自己的日志里把出错的文件捞出来：
+            #   ... rsync: [sender] read errors mapping "/vol00/.../DJI_x.MP4": Input/output error (5)
+            #   ... DJI_x.MP4 failed verification -- update discarded (will try again).
+            awk '
+                {
+                    if (match($0, /read errors mapping "[^"]*"/)) {
+                        s = substr($0, RSTART + 20, RLENGTH - 21)
+                        n = split(s, a, "/"); print a[n]
+                    } else if ((i = index($0, " failed verification")) > 0) {
+                        s = substr($0, 1, i - 1)
+                        gsub(/^.*[^A-Za-z0-9._-]/, "", s)
+                        if (s != "") print s
+                    }
+                }' "$rlog" 2>/dev/null | sort -u >> "$sup"
+            [ -s "$sup" ] && log "rsync 报错涉及：$(sort -u "$sup" | tr '\n' ' ')"
+        fi
         rm -f "$nlist"
     done < <( awk -F'\t' '{print $1 "\t" $2}' "$PLAN" | sort -u )
 
@@ -648,15 +703,19 @@ process_part() {
     # 按「文件名+字节数」判定为已导入，从此永久跳过 —— 相册里就是个播不动的残片，
     # 而日志里只写着 rc=23，谁也想不到是哪个文件坏了。
     #
-    # 所以两个维度都看，缺一不可：
-    #   · 字节数 —— 半截文件；
-    #   · mtime  —— rsync 写完最后一个字节才落时间戳（-t）。写满但没来得及落
-    #     时间戳的文件，mtime 是「现在」而不是拍摄时间，靠这一条就能认出来。
-    #     源在 exFAT 上时间戳精度 2 秒，留 2 秒容差抵消取整差异。
+    # 判定一共四条，任何一条命中就判为不可信：
+    #   1) rsync 自己点名报错的文件（--log-file 里 read errors / failed verification）；
+    #   2) 字节数与源不符 —— 半截文件；
+    #   3) mtime 与源不符（2 秒容差）—— rsync 写完最后一个字节才落时间戳，写满
+    #      但没落下时间戳的文件 mtime 是「现在」；
+    #   4) 源已经不在（设备中途掉线）时没法比时间，退回看「目标 mtime 是否落在本次
+    #      运行的时间窗内」—— 1.0.16 就是栽在这里：设备在传输末尾掉了，第 3 条
+    #      静默失效，文件靠「大小一致」混过校验，进了库就再也没被修过。
+    #
     # 判定为坏的文件改名成 <名字>.bad，不直接删：用户可能开着「传完删源文件」，
-    # 万一是别的原因误判，删掉就等于把素材真毁了。改名后既不命中库索引，
-    # 也还能在文件管理器里手工抢救。
-    local BAD=0 FIXED=0 vb vl vn vs vp dsz mtd mts gap badf
+    # 万一是别的原因误判，删掉就等于把素材真毁了。改名后既不命中库索引
+    # （索引按名字+大小），也还能在文件管理器里手工抢救，下次插卡必然重传。
+    local BAD=0 FIXED=0 vb vl vn vs vp dsz mtd mts gap badf why
     while IFS=$'\t' read -r vb vl vn vs; do
         [ -z "$vn" ] && continue
         vp="$DEST/$vb/$vn"
@@ -664,29 +723,32 @@ process_part() {
             BAD=$((BAD + 1)); log "校验缺失: $vp"
             continue
         fi
-        badf=0
+        badf=0; why=""
+        if [ -f "$sup" ] && grep -qxF "$vn" "$sup" 2>/dev/null; then
+            badf=1; why="rsync 报读取错误"
+        fi
         dsz=$(stat -c %s "$vp" 2>/dev/null)
         if [ "$dsz" != "$vs" ]; then
-            badf=1
-            log "校验大小不符: $vp（目标 ${dsz:-?} / 源 $vs）"
+            badf=1; why="${why:+$why；}大小 ${dsz:-?}≠源 $vs"
         else
             mtd=$(stat -c %Y "$vp" 2>/dev/null)
             mts=$(stat -c %Y "$vl/$vn" 2>/dev/null)
             if [ -n "$mtd" ] && [ -n "$mts" ]; then
                 gap=$(( mtd - mts )); [ "$gap" -lt 0 ] && gap=$(( -gap ))
                 if [ "$gap" -gt 2 ]; then
-                    badf=1
-                    log "校验时间戳不符: $vp（与源相差 ${gap}s，未写完）"
+                    badf=1; why="${why:+$why；}时间戳与源相差 ${gap}s"
                 fi
+            elif [ -n "$mtd" ] && [ "$mtd" -ge "$((COPY_START - 2))" ]; then
+                badf=1; why="${why:+$why；}源已消失且目标 mtime 落在本次运行窗口内"
             fi
         fi
         if [ "$badf" = "1" ]; then
             BAD=$((BAD + 1))
             if mv -f "$vp" "$vp.bad" 2>/dev/null; then
                 FIXED=$((FIXED + 1))
-                log "已将未完成的文件改名为 ${vn}.bad，下次插入会重新传输"
+                log "校验未通过（$why）: ${vn} → 已改名为 ${vn}.bad，下次插入会重新传输"
             else
-                log "无法改名 ${vp}.bad，下次插入仍可能被跳过"
+                log "校验未通过（$why）：${vp} 无法改名 .bad，下次插入仍可能被跳过"
             fi
         elif [ -f "$vp.bad" ]; then
             rm -f "$vp.bad" 2>/dev/null    # 这次传完整了，上一轮留下的残件没有价值
@@ -696,13 +758,17 @@ process_part() {
     if [ "$BAD" -ne 0 ]; then
         log "校验未通过：$BAD 个文件异常（已改名 $FIXED 个），本次不清理源文件"
     fi
-    rm -f "$PLAN"
+    rm -f "$PLAN" "$sup"
 
-    if [ "$RC" -ne 0 ]; then
-        notify fail "device=$TAG（$DEV）" "reason=rsync 返回 $RC，请查看日志" "dest=$DEST" \
+    if [ "$ANYFAIL" -ne 0 ] || [ "$BAD" -ne 0 ]; then
+        # 前面某组失败、最后一组成功时，$RC 是 0；history 里照写 0 会让人以为
+        # rsync 没报错。把「有任意一组失败」折算成 1 记下来。
+        local RC_OUT="$RC"
+        [ "$ANYFAIL" -ne 0 ] && [ "$RC" -eq 0 ] && RC_OUT=1
+        notify fail "device=$TAG（$DEV）" "reason=rsync 返回 $RC_OUT，$BAD 个文件校验未通过" "dest=$DEST" \
             "bad=$BAD" "elapsed=$(( $(date +%s) - PART_START ))"
         printf '{"ts":%s,"device":"%s","tag":"%s","link":"%s","new_files":%s,"total":%s,"dest":"%s","rc":%s,"bad":%s}\n' \
-            "$(date +%s)" "$DEV" "$TAG" "$LINK" "$DONE" "$PEND" "$DEST" "$RC" "$BAD" >> "$HISTORY"
+            "$(date +%s)" "$DEV" "$TAG" "$LINK" "$DONE" "$PEND" "$DEST" "$RC_OUT" "$BAD" >> "$HISTORY"
         [ "$OWN" = "1" ] && umount "$MP" 2>/dev/null
         return 1
     fi
