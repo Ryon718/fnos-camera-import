@@ -482,6 +482,9 @@ process_part() {
     set_status true copying "$DEV" "$TAG" 0 "$PEND" 0 "" -1
 
     local DONE=0 BYTES=0 RC=0 ANYFAIL=0 raw item rest ilen
+    # SRC_GONE：传输途中源设备从系统里消失（拔线、链路掉死）。
+    # 必须自己判、并立刻收手，见下面读循环里的说明。
+    local SRC_GONE=0 last_prog=0
     local COPY_START COPY_SECS AVG_BPS
     local SPD_MAX="" SPD_MIN="" SPD_CNT=0 bps
     local LAST_SPEED="" last_ts=0 now
@@ -505,6 +508,8 @@ process_part() {
     : > "$sup"
     while IFS=$'\t' read -r gb gl; do
         [ -z "$gl" ] && continue
+        # 源设备已经断开，剩下的组不用再试（每组都会立刻报同样的 EIO）
+        [ "$SRC_GONE" = "1" ] && break
         nlist="$STAGE/list.$$.txt"
         awk -F'\t' -v b="$gb" -v l="$gl" '$1==b && $2==l {print $3}' "$PLAN" > "$nlist"
         if [ ! -s "$nlist" ]; then
@@ -577,6 +582,16 @@ process_part() {
                 rc_read=$?
                 if [ "$rc_read" -gt 128 ]; then
                     # 超时（>128 是 read 的超时返回），rsync 还活着，只是没输出
+                    if [ ! -b "/dev/$DEV" ]; then
+                        log "源设备 /dev/$DEV 已从系统消失（拔线/掉线），中止本次传输"
+                        SRC_GONE=1
+                        break
+                    fi
+                    # 20 秒没有进度就别再显示旧速率：界面上"96MB/s 还在涨"其实
+                    # 早就卡住了，比不显示更误导。
+                    if [ "$last_prog" -gt 0 ] && [ $(( $(date +%s) - last_prog )) -gt 20 ]; then
+                        LAST_SPEED=""
+                    fi
                     set_status true copying "$DEV" "$TAG" "$DONE" "$PEND" \
                                "$overall" "$LAST_SPEED" "$eta"
                     continue
@@ -588,6 +603,20 @@ process_part() {
                 "") continue ;;
             esac
 
+            # 每收到一行都顺手确认源设备还在。
+            #
+            # 为什么必须自己判：拔线之后块设备节点会立刻从 /sys/block 和 /dev
+            # 消失，但 rsync 不会马上退出 —— 它已经读进内核页缓存的那些页还在，
+            # 于是它继续把缓存里的数据往目标盘写，progress2 照常报字节和速率。
+            # 实测：16:27 拔线，界面一路显示 96MB/s、进度从 47% 涨到 100%，
+            # 直到 16:30:46 才报失败，白写了 10.7GB 再改名 .bad。用户看到的是
+            # "设备未检测到 + 正在拷贝 30%"，也就是所谓的「假传」。
+            if [ ! -b "/dev/$DEV" ]; then
+                log "源设备 /dev/$DEV 已从系统消失（拔线/掉线），中止本次传输"
+                SRC_GONE=1
+                break
+            fi
+
             if [[ "$raw" == *"%"* && "$raw" == *"/s"* ]]; then
                 # progress2 行：  1,234,567  45%   12.34MB/s    0:02:10
                 # 首列的字节数是本组内的已传量，加上前面几组的 run_start_bytes
@@ -596,6 +625,7 @@ process_part() {
                     cur_bytes="${BASH_REMATCH[1]//,/}"
                     LAST_SPEED="${BASH_REMATCH[3]// /}"
                     now=$(date +%s)
+                    last_prog=$now
                     el=$((now - COPY_START))
                     [ "$el" -lt 1 ] && el=1
 
@@ -650,6 +680,19 @@ process_part() {
         done
         eval "exec ${rfd}<&-" 2>/dev/null
         RC=0
+        # 源设备跑了就别等它优雅退出：它在拿页缓存继续写，越早掐断越少浪费。
+        # 一路 TERM → 3 秒 → KILL，和 cleanup_all 一个力度。
+        if [ "$SRC_GONE" = "1" ] && [ -n "$RSPID" ]; then
+            pkill -TERM -P "$RSPID" 2>/dev/null
+            kill -TERM "$RSPID" 2>/dev/null
+            local wi
+            for wi in 1 2 3; do
+                kill -0 "$RSPID" 2>/dev/null || break
+                sleep 1
+            done
+            pkill -KILL -P "$RSPID" 2>/dev/null
+            kill -KILL "$RSPID" 2>/dev/null
+        fi
         # 两行分开记：输出流结束（read 读到 EOF）和 rsync 真正退出是两件事。
         # 如果只看到第一行、没有第二行，说明脚本在 wait 里被打断了。
         log "rsync 输出流结束，等待进程退出（pid=${RSPID:-无}）"
@@ -659,6 +702,8 @@ process_part() {
             RC=1
             log "rsync 未能启动（coproc 无 pid）"
         fi
+        # 24 = rsync 自己的「传输中文件消失」退出码，语义正好对得上
+        [ "$SRC_GONE" = "1" ] && RC=24
         log "rsync 进程已退出 rc=$RC"
         RSYNC_PID=""
         log "rsync 结束 $gl rc=$RC，本次实传 $((BYTES - run_start_bytes)) 字节 / $DONE 个（累计）"
@@ -763,9 +808,14 @@ process_part() {
     if [ "$ANYFAIL" -ne 0 ] || [ "$BAD" -ne 0 ]; then
         # 前面某组失败、最后一组成功时，$RC 是 0；history 里照写 0 会让人以为
         # rsync 没报错。把「有任意一组失败」折算成 1 记下来。
-        local RC_OUT="$RC"
+        local RC_OUT="$RC" REASON
         [ "$ANYFAIL" -ne 0 ] && [ "$RC" -eq 0 ] && RC_OUT=1
-        notify fail "device=$TAG（$DEV）" "reason=rsync 返回 $RC_OUT，$BAD 个文件校验未通过" "dest=$DEST" \
+        if [ "$SRC_GONE" = "1" ]; then
+            REASON="源设备在传输途中断开（拔线/掉线），已中止；$BAD 个文件未完成"
+        else
+            REASON="rsync 返回 $RC_OUT，$BAD 个文件校验未通过"
+        fi
+        notify fail "device=$TAG（$DEV）" "reason=$REASON" "dest=$DEST" \
             "bad=$BAD" "elapsed=$(( $(date +%s) - PART_START ))"
         printf '{"ts":%s,"device":"%s","tag":"%s","link":"%s","new_files":%s,"total":%s,"dest":"%s","rc":%s,"bad":%s}\n' \
             "$(date +%s)" "$DEV" "$TAG" "$LINK" "$DONE" "$PEND" "$DEST" "$RC_OUT" "$BAD" >> "$HISTORY"

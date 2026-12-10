@@ -416,16 +416,22 @@ function renderStatus(s){
     const hasDev = !!(s.devices && s.devices.length);
     hintEl.style.display = (running || hasDev) ? "none" : "block";
   }
-  $("dot").className = "dot " + (running ? "run" : (stale ? "err" : (CFG.enabled ? "on" : "")));
-  $("badge").textContent = running ? "正在导入"
+  const dev = (s.devices && s.devices[0]) || null;
+  // 运行中却扫不到任何可移动设备 = 源设备已经断开（拔线/掉线）。
+  // 拔线之后 rsync 还会拿内核页缓存继续往目标盘写几秒到几分钟，进度和速率
+  // 都还在涨，界面上若是照旧显示「正在拷贝」，用户看到的就是所谓的「假传」。
+  // 这里直接把话说破，别让用户以为还在正常传。
+  const devGone = running && !dev;
+  $("dot").className = "dot " + (running ? (devGone ? "err" : "run") : (stale ? "err" : (CFG.enabled ? "on" : "")));
+  $("badge").textContent = running ? (devGone ? "设备已断开" : "正在导入")
     : (stale ? "上次导入异常中止" : (CFG.enabled ? "待命中" : "已停用"));
 
-  $("stPhase").textContent = running ? (st.phase === "eject" ? "正在弹出设备" : "正在拷贝素材")
+  $("stPhase").textContent = running
+    ? (devGone ? "源设备已断开，正在收尾" : (st.phase === "eject" ? "正在弹出设备" : "正在拷贝素材"))
     : (stale ? "导入进程已消失，请重新插入设备" : "空闲");
-  const dev = (s.devices && s.devices[0]) || null;
   $("stDev").textContent = dev
     ? `${dev.name}  ${fmtSize(dev.size)}${dev.link ? "  · " + fmtLink(dev.link) : ""}`
-    : "未检测到";
+    : (running ? "已断开" : "未检测到");
   if(running){
     // 优先用 rsync progress2 的字节级百分比；拿不到时退回文件数估算
     const pctRaw = Number(st.pct);
@@ -439,8 +445,9 @@ function renderStatus(s){
       ? `${pct}%（第 ${idx}/${st.total} 个）`
       : (st.phase === "eject" ? "收尾中" : "准备中");
     $("bar").style.width = pct + "%";
-    $("stSpeed").textContent = st.speed || "—";
-    $("stEta").textContent = st.phase === "eject" ? "即将完成" : fmtEta(st.eta);
+    $("stSpeed").textContent = devGone ? "—" : (st.speed || "—");
+    $("stEta").textContent = devGone ? "等待重新插入"
+      : (st.phase === "eject" ? "即将完成" : fmtEta(st.eta));
   }else{
     $("stProg").textContent = "—";
     $("bar").style.width = "0%";
