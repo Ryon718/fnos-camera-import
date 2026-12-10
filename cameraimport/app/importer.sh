@@ -377,7 +377,7 @@ process_part() {
     # 所以先对整个目标库建一次「文件名 + 字节数」索引，跨目录认定同一个文件。
     mkdir -p "$STAGE"
     local IDX="$STAGE/have.$$.idx"
-    find "$DEST" -type f -printf '%f\t%s\n' 2>/dev/null > "$IDX"
+    find "$DEST" -name '.cameraimport-partial' -prune -o -type f -printf '%f\t%s\n' 2>/dev/null > "$IDX"
     local HAVE_N
     HAVE_N=$(awk 'END{print NR}' "$IDX")
     local -A HAVESET=()
@@ -396,11 +396,15 @@ process_part() {
     # *.bad 是本版新增的：校验没过（半截/全零）的文件被改名的结果。正常情况下
     # 源卡再插一次就会重传成功、并顺手把 .bad 删掉；留在库里的 .bad 说明那份
     # 素材源卡上已经没有了，需要用户自己看一眼再决定。
-    if find "$DEST" -type f \( -name '.*.??????' -o -name '*.bad' \) -print -quit 2>/dev/null | grep -q .; then
+    # .cameraimport-partial/ 里是 rsync 的半截文件：不影响相册（隐藏目录），
+    # 但会占空间，所以一并统计进这条提示。
+    if find "$DEST" -type f \( -name '.*.??????' -o -name '*.bad' \
+            -o -path '*/.cameraimport-partial/*' \) -print -quit 2>/dev/null | grep -q .; then
         local ORPH_N ORPH_MB
-        read -r ORPH_N ORPH_MB < <(find "$DEST" -type f \( -name '.*.??????' -o -name '*.bad' \) -printf '1 %s\n' 2>/dev/null \
+        read -r ORPH_N ORPH_MB < <(find "$DEST" -type f \( -name '.*.??????' -o -name '*.bad' \
+            -o -path '*/.cameraimport-partial/*' \) -printf '1 %s\n' 2>/dev/null \
             | awk '{n++; s+=$2} END{printf "%d %d", n+0, s/1048576}')
-        log "提示：目标库有 $ORPH_N 个中断残留的临时/异常文件（含 .bad），合计约 $ORPH_MB MB，确认无用后可手工删除"
+        log "提示：目标库有 $ORPH_N 个中断残留的半截/异常文件（含 .bad 与隐藏的 .cameraimport-partial），合计约 $ORPH_MB MB，确认无用后可手工删除"
     fi
 
     local PLAN="$STAGE/plan.$$.tsv"
@@ -552,9 +556,20 @@ process_part() {
         # pid，就无法 wait —— 脚本想走就走。coproc 有 pid，循环结束后 wait
         # 到底，脚本退出时 rsync 一定已经结束。
         # coproc 里开 pipefail，是为了让 wait 拿到 rsync 的退出码而不是 tr 的。
+        #
+        # --partial-dir=.cameraimport-partial：被打断的半截文件放进隐藏子目录，
+        # 不留在素材的真实文件名上。原因是那个位置太敏感了——
+        #   · 相册会把 3.9GB 的半个 mp4 当成一条坏素材扫进来；
+        #   · 判重索引按「文件名+字节数」认文件，一个正好写满大小的残片会被
+        #     当成「已导入」，从此不再重传（1.0.16 首版就是这么出的事故）。
+        # 放进 .cameraimport-partial 后，目标位置要么没有文件、要么是完整文件，
+        # 校验环节因此只需要处理「缺失 / 大小不符 / 时间戳不符」三种确定情况。
+        # 注意：本地到本地 rsync 默认走 whole-file，不会拿这份残片做增量，
+        # 所以它省不了时间（瓶颈是读卡），只是把残片藏起来、并在成功后自动清掉。
         coproc RSYNC_PIPE {
             set -o pipefail
             rsync -rt --partial --no-inc-recursive \
+                  --partial-dir=.cameraimport-partial \
                   --info=progress2 --chown="$OWNER_UID:$OWNER_GID" \
                   --log-file="$rlog" \
                   "${EX[@]}" --files-from="$nlist" --out-format='%i|%n|%l' \
