@@ -32,6 +32,11 @@
     color:#3a3f47;padding:9px 12px;border-radius:10px;font:inherit;font-size:13.5px;cursor:pointer}
   .nav-item:hover{background:#f2f4f8}
   .nav-item.active{background:#eef2ff;color:var(--accent);font-weight:600}
+  /* 有改动没保存时，在导航项右侧点一个小圆点。侧栏那个常驻保存按钮去掉以后，
+     这是唯一能把「还没存」这件事显示出来的地方。 */
+  .nav-item.dirty{position:relative}
+  .nav-item.dirty::after{content:"";position:absolute;right:9px;top:50%;width:6px;height:6px;
+    margin-top:-3px;border-radius:50%;background:#f59e0b}
   .side-foot{margin-top:auto;display:flex;flex-direction:column;gap:8px;padding:0 8px}
   .ver{font-size:11.5px;color:var(--sub);text-align:center}
 
@@ -49,6 +54,8 @@
   .row .label{flex:1}
   .row .label b{display:block;font-weight:500;font-size:14px}
   .row .label span{display:block;color:var(--sub);font-size:12.5px;margin-top:2px}
+  /* 一行里放两个按钮（改目录 / 改回默认），窄屏可折行 */
+  .rowact{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;flex-shrink:0}
 
   select,input[type=text],input[type=number]{
     font:inherit;padding:8px 11px;border:1px solid var(--line);border-radius:9px;
@@ -138,18 +145,17 @@
     /* 单列时 grid 默认会把两行拉伸到 min-height:100vh，顶栏会被撑成一整屏高、
        按钮和页面标题之间空出一大片。align-content/align-items 都改成 start。 */
     .app{grid-template-columns:1fr;align-content:start;align-items:start}
-    /* 两行：第一行品牌 + 保存，第二行导航横向滚动。
-       单行排下来导航会把保存按钮挤出屏幕，用户根本找不到保存。 */
+    /* 两行：第一行品牌，第二行导航横向滚动（侧栏的保存按钮已去掉，
+       三个设置页各自底部都有，顶栏不必再挤一个）。 */
     .side{position:sticky;top:0;z-index:20;height:auto;flex-direction:row;flex-wrap:wrap;
       align-items:center;gap:8px;padding:10px 12px;border-right:0;border-bottom:1px solid var(--line)}
     .brand{order:0;padding:0}
-    .side-foot{order:1;margin:0 0 0 auto;flex-direction:row;align-items:center;padding:0}
-    .side-foot .ver{display:none}
-    .side-foot .btn-primary{padding:8px 13px;width:auto}
+    .side-foot{display:none}
     .brand .bt b{display:none}
     .nav{order:2;flex-basis:100%;flex-direction:row;gap:4px;overflow-x:auto;scrollbar-width:none}
     .nav::-webkit-scrollbar{display:none}
     .nav-item{white-space:nowrap;padding:7px 11px;width:auto}
+    .nav-item.dirty{padding-right:20px}
     .main{padding:18px 14px 60px}
     .page h1{font-size:16px;margin-bottom:12px}
     .card{padding:16px 14px}
@@ -183,7 +189,6 @@
       <button class="nav-item" data-page="log">运行日志</button>
     </nav>
     <div class="side-foot">
-      <button class="btn-primary wide" onclick="save()">保存设置</button>
       <div class="ver" id="verText">—</div>
     </div>
   </aside>
@@ -239,9 +244,9 @@
         </div>
 
         <div class="hint">
-          想给某张卡单独指定位置：把它插上，回到「概览」点 <b>给这张卡指定目录</b>，这边会自动列出已指定的卡。<br>
+          给某张卡单独指定位置：插上卡后在「概览」点 <b>给这张卡指定目录</b>；已经指定过的卡会列在上面，卡没插着也能直接点 <b>改目录</b> 换位置，点 <b>改回默认</b> 就恢复走上面的默认目录。<br>
           在相机机身里格式化会换掉卡的标识，那张卡会退回默认目录，重新指定一次就行。<br>
-          改完记得保存（宽屏在左下角，窄屏在右上角）。
+          改完点这一页下面的「保存设置」。三个设置页共用同一份配置，在哪一页保存都会一起提交。
         </div>
         <div class="actions"><button class="btn-primary" onclick="save()">保存设置</button></div>
       </div>
@@ -398,7 +403,7 @@
 <script>
 let CFG = {}, VOLS = [], USERS = [], curBrowse = "/vol1", timer = null, FAST = false;
 // 目录选择弹窗这次是给「设置里的默认目录」选，还是给「刚插上的这张卡」选
-let browseTarget = "config", curDevUuid = "", LAST_DEV = null;
+let browseTarget = "config", browseDevUuid = "", curDevUuid = "", LAST_DEV = null;
 
 const PAGES = ["home", "cards", "settings", "notify", "history", "log"];
 let curPage = "home";
@@ -417,9 +422,44 @@ function toast(msg){
   clearTimeout(t._h); t._h = setTimeout(()=>t.classList.remove("show"), 2200);
 }
 
+// ---------- 未保存改动 ----------
+// 侧栏那个常驻「保存设置」已经去掉：卡片与目录 / 导入设置 / 完成通知 三页各自底部
+// 都有保存按钮，而且提交的是同一份配置的全部字段 —— 在哪一页点都等于保存全部。
+// 代价是「改完不点保存就切页」会被悄无声息地丢掉，所以改过就记一笔：
+// 导航项上点一个小圆点，切走时问一句。
+const FORM_IDS = ["destPath","enabled","ownerUid","layout","includeLrf","ejectAfter",
+                  "deleteSource","minFree","nEnabled","nChannel","nWebhook","nSecret",
+                  "nOnSuccess","nOnFailure","nOnSkip"];
+const dirtyPages = new Set();
+
+function markDirty(el){
+  const page = el.closest(".page");
+  if(!page) return;
+  const key = page.id.replace("page-","");
+  dirtyPages.add(key);
+  const nav = document.querySelector(`.nav-item[data-page="${key}"]`);
+  if(nav) nav.classList.add("dirty");
+}
+
+function clearDirty(){
+  dirtyPages.clear();
+  document.querySelectorAll(".nav-item").forEach(el=>el.classList.remove("dirty"));
+}
+
+// 离开带未保存改动的页面时拦一次；用户自己选「离开」就不再重复问同一页
+function confirmLeave(to){
+  if(to === curPage || !dirtyPages.has(curPage)) return true;
+  if(!confirm("这一页的改动还没保存，确定离开？")) return false;
+  dirtyPages.delete(curPage);
+  const nav = document.querySelector(`.nav-item[data-page="${curPage}"]`);
+  if(nav) nav.classList.remove("dirty");
+  return true;
+}
+
 // ---------- 导航 ----------
 function go(page){
   if(!PAGES.includes(page)) page = "home";
+  if(!confirmLeave(page)) return;
   curPage = page;
   document.querySelectorAll(".page").forEach(el=>el.classList.toggle("active", el.id === "page-" + page));
   document.querySelectorAll(".nav-item").forEach(el=>el.classList.toggle("active", el.dataset.page === page));
@@ -523,12 +563,17 @@ function renderDeviceList(){
   const keys = Object.keys(m);
   if(!keys.length){ sub.style.display = "none"; box.innerHTML = ""; return; }
   sub.style.display = "block";
+  // 卡的身份（分区 UUID）和名字早就存进配置了，所以改目录不必再把卡插上：
+  // 这里直接给每张已记录的卡一个「改目录」，走同一个选择器。
   box.innerHTML = keys.map(k=>{
     const d = m[k] || {};
     const nm = d.label || (k.slice(0, 8) + "…");
     return `<div class="row">
       <div class="label"><b>${esc(nm)}</b><span class="mono">${esc(d.dest || "")}</span></div>
-      <button class="btn-ghost" onclick="resetDeviceDest('${esc(k)}')">改回默认</button>
+      <div class="rowact">
+        <button class="btn-ghost" onclick="editDeviceDest('${esc(k)}')">改目录</button>
+        <button class="btn-ghost" onclick="resetDeviceDest('${esc(k)}')">改回默认</button>
+      </div>
     </div>`;
   }).join("");
 }
@@ -806,7 +851,7 @@ async function save(){
     method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body)
   }).then(r=>r.json());
   // 保存后立刻把输入框刷成后端回的打码值，否则刚粘贴的明文会一直留在页面上
-  if(r.ok){ CFG = r.config; fillNotifyInputs(CFG.notify); refreshHints(); toast("已保存"); }
+  if(r.ok){ CFG = r.config; clearDirty(); fillNotifyInputs(CFG.notify); refreshHints(); toast("已保存"); }
   else toast(r.error || "保存失败");
   return !!r.ok;
 }
@@ -844,12 +889,16 @@ async function clearHistory(){
 }
 
 // ---------- 目录选择 ----------
-async function openBrowser(target){
+async function openBrowser(target, uuid){
   browseTarget = target || "config";
+  browseDevUuid = uuid || "";
   $("modal").classList.add("show");
   $("mTitle").textContent = browseTarget === "device" ? "选择这张卡的目录" : "选择目录";
+  // 从卡片列表进来时，卡可能没插着 —— 那就从它上次存的目录开始浏览。
+  // 从概览进来才用 LAST_DEV（当前插着的这张）。
+  const known = browseDevUuid ? ((CFG.devices || {})[browseDevUuid] || {}).dest : "";
   const start = browseTarget === "device"
-    ? ((LAST_DEV && LAST_DEV.dest) || "")
+    ? (browseDevUuid ? (known || "") : ((LAST_DEV && LAST_DEV.dest) || ""))
     : $("destPath").value.trim();
   curBrowse = start && start !== "/" ? start : "/vol1";
   await loadBrowse(curBrowse);
@@ -880,7 +929,7 @@ async function loadBrowse(path){
 function chooseCurrent(){
   const p = curBrowse;
   if(browseTarget === "device"){
-    setDeviceDest(p);
+    setDeviceDest(p, browseDevUuid || undefined);
   }else{
     $("destPath").value = p;
     refreshHints();          // 程序化改值不会触发 input 事件，提示得手动重算
@@ -888,12 +937,16 @@ function chooseCurrent(){
   closeBrowser();
 }
 
-// 给当前插着的这张卡单独指定目录（path 传空 = 改回默认目录）
+// 给某张卡单独指定目录（path 传空 = 改回默认目录）。
+// uuid 不传 = 当前插着的这张；传了就从「单独指定过的卡」列表里改，不需要插卡。
 async function setDeviceDest(path, uuid){
   const u = uuid || curDevUuid;
   if(!u) return toast("先插上设备再指定");
+  const prev = (CFG.devices || {})[u] || {};
   const d = (LAST_DEV && (!uuid || uuid === curDevUuid)) ? LAST_DEV : null;
-  const label = d ? `${fmtSize(d.size)} · ${esc(d.uuid_short || "")}` : "";
+  // 名字保留原来的：从列表改目录时卡没插着，拿不到容量，不能把已有标签冲成空。
+  const label = d ? `${fmtSize(d.size)} · ${d.uuid_short || ""}`
+                  : (prev.label || (u.slice(0, 8) + "…"));
   const r = await fetch("api/device", {
     method:"POST", headers:{"Content-Type":"application/json"},
     body: JSON.stringify({uuid: u, dest: path || "", label})
@@ -905,11 +958,18 @@ async function setDeviceDest(path, uuid){
   refreshAll(false);
 }
 async function resetDeviceDest(uuid){ await setDeviceDest("", uuid); }
+// 列表里改目录：卡可能没插着，起点从它上次的目录开始浏览
+function editDeviceDest(uuid){ openBrowser("device", uuid); }
 
 document.addEventListener("DOMContentLoaded", async ()=>{
   document.querySelectorAll(".nav-item").forEach(b=>{
     b.addEventListener("click", ()=>go(b.dataset.page));
   });
+  // 三页表单里的任一控件改动都记一笔（程序化赋值不触发事件，不会误报）
+  const formHost = document.querySelector(".main");
+  ["input","change"].forEach(ev=>formHost.addEventListener(ev, e=>{
+    if(e.target.id && FORM_IDS.includes(e.target.id)) markDirty(e.target);
+  }));
   document.querySelectorAll(".tab[data-log]").forEach(b=>{
     b.addEventListener("click", ()=>{
       LOG.which = b.dataset.log;
