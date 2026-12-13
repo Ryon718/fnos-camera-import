@@ -87,6 +87,12 @@ echo
 echo "==> 签名打包"
 cd "$HERE"
 rm -f ./*.fpk 2>/dev/null || true
+# fnpack 直接把源码目录打进去，不做任何过滤。只要在这台机器上起过一次
+# server.py（哪怕只是为了测一个接口），app/ 下就会长出 __pycache__/，
+# 然后被原样打进门包：多出二十几 KB、每次体积都不一样，还带着本机的
+# Python 版本号。本地 build.py 有白名单过滤，fnpack 没有，只能在这里清。
+find "$SRC" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
+find "$SRC" \( -name '*.pyc' -o -name '*.pyo' -o -name '.DS_Store' \) -delete 2>/dev/null || true
 HOME="$FPK_HOME" fnpack build --key "$KEY" --cert "$CRT" --directory "$SRC" || die "fnpack build 失败"
 
 FPK=$(ls -t ./*.fpk 2>/dev/null | head -1 || true)
