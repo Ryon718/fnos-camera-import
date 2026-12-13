@@ -115,8 +115,14 @@
       <div><span>传输速度</span><b id="stSpeed">—</b></div>
       <div><span>预计剩余</span><b id="stEta">—</b></div>
       <div><span>目标目录剩余</span><b id="stFree">—</b></div>
+      <div><span>这张卡存到</span><b id="stDest">—</b></div>
     </div>
     <div class="bar"><i id="bar" style="width:0%"></i></div>
+    <div class="pathrow" id="devDestBar" style="display:none;margin-top:10px">
+      <span class="hint" id="devDestHint" style="flex:1;display:block"></span>
+      <button class="btn-ghost" onclick="openBrowser('device')">给这张卡指定目录</button>
+      <button class="btn-ghost" id="devDestReset" style="display:none" onclick="resetDeviceDest()">改回默认</button>
+    </div>
     <div class="hint" id="devHint">插上相机没反应？在相机屏幕「设置 → 传输」里选 <b>U 盘模式</b>（不是实时投屏、不是无线追播），再用相机自带的快充线连到 NAS 的 USB 口。选「仅充电」或 MTP 都不会出现磁盘。</div>
   </div>
 
@@ -141,6 +147,12 @@
       <button class="btn-ghost" onclick="openBrowser()">浏览</button>
     </div>
     <div class="hint danger" id="userHint" style="display:none"></div>
+
+    <div class="sub" id="devSub" style="display:none">
+      <div class="label"><b>多张卡分开存</b><span>下面这些卡存到各自的目录；没列出来的卡一律存到上面的默认目录</span></div>
+      <div class="hint" style="display:block;padding:6px 0">在相机机身里格式化会换掉卡的标识，需要再指定一次；换卡不换目录的话不用管这里。</div>
+      <div id="devList"></div>
+    </div>
 
     <div class="row">
       <div class="label"><b>目录结构</b><span>相机原来的 DCIM/xxx 层级不带过来，文件直接摊在下面</span></div>
@@ -237,7 +249,7 @@
 
 <div class="modal" id="modal">
   <div class="box">
-    <div class="hd"><b>选择目录</b><span class="path" id="mPath"></span></div>
+    <div class="hd"><b id="mTitle">选择目录</b><span class="path" id="mPath"></span></div>
     <ul id="mList"></ul>
     <div class="ft">
       <button class="btn-ghost" onclick="chooseCurrent()">选择当前目录</button>
@@ -251,6 +263,14 @@
 
 <script>
 let CFG = {}, VOLS = [], USERS = [], curBrowse = "/vol1", timer = null, FAST = false;
+// 目录选择弹窗这次是给「设置里的默认目录」选，还是给「刚插上的这张卡」选
+let browseTarget = "config", curDevUuid = "", LAST_DEV = null;
+
+// 用户给的目录名直接进 innerHTML，必须转义
+function esc(s){
+  return String(s == null ? "" : s).replace(/[&<>"']/g, c =>
+    ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
 
 const $ = id => document.getElementById(id);
 
@@ -343,7 +363,25 @@ function renderConfig(){
   sel.addEventListener("change", syncOwnerDest);
   $("destPath").addEventListener("input", refreshHints);
   $("layout").addEventListener("change", refreshHints);
+  renderDeviceList();
   refreshHints();
+}
+
+// 已单独指定目录的卡。没有记录时不显示这一块 —— 单卡用户不会看到任何多余的东西。
+function renderDeviceList(){
+  const sub = $("devSub"), box = $("devList");
+  const m = CFG.devices || {};
+  const keys = Object.keys(m);
+  if(!keys.length){ sub.style.display = "none"; box.innerHTML = ""; return; }
+  sub.style.display = "block";
+  box.innerHTML = keys.map(k=>{
+    const d = m[k] || {};
+    const nm = d.label || (k.slice(0, 8) + "…");
+    return `<div class="row">
+      <div class="label"><b>${esc(nm)}</b><span class="mono">${esc(d.dest || "")}</span></div>
+      <button class="btn-ghost" onclick="resetDeviceDest('${esc(k)}')">改回默认</button>
+    </div>`;
+  }).join("");
 }
 
 function refreshHints(){
@@ -432,6 +470,23 @@ function renderStatus(s){
   $("stDev").textContent = dev
     ? `${dev.name}  ${fmtSize(dev.size)}${dev.link ? "  · " + fmtLink(dev.link) : ""}`
     : (running ? "已断开" : "未检测到");
+
+  // ---- 这张卡存到哪 ----
+  LAST_DEV = dev;
+  curDevUuid = dev && dev.uuid ? dev.uuid : "";
+  const destBar = $("devDestBar");
+  if(dev && curDevUuid){
+    const dest = dev.dest || CFG.dest_path || "—";
+    $("stDest").textContent = dest;
+    destBar.style.display = "flex";
+    $("devDestHint").textContent = dev.bound
+      ? `这张卡已单独指定，不再跟随默认目录`
+      : `这张卡没有单独指定，跟随默认目录`;
+    $("devDestReset").style.display = dev.bound ? "" : "none";
+  }else{
+    $("stDest").textContent = CFG.dest_path || "—";
+    destBar.style.display = "none";
+  }
   if(running){
     // 优先用 rsync progress2 的字节级百分比；拿不到时退回文件数估算
     const pctRaw = Number(st.pct);
@@ -574,9 +629,13 @@ async function clearHistory(){
   refreshAll(false);
 }
 
-async function openBrowser(){
+async function openBrowser(target){
+  browseTarget = target || "config";
   $("modal").classList.add("show");
-  const start = $("destPath").value.trim();
+  $("mTitle").textContent = browseTarget === "device" ? "选择这张卡的目录" : "选择目录";
+  const start = browseTarget === "device"
+    ? ((LAST_DEV && LAST_DEV.dest) || "")
+    : $("destPath").value.trim();
   curBrowse = start && start !== "/" ? start : "/vol1";
   await loadBrowse(curBrowse);
 }
@@ -603,10 +662,33 @@ async function loadBrowse(path){
   });
 }
 function chooseCurrent(){
-  $("destPath").value = curBrowse;
+  const p = curBrowse;
+  if(browseTarget === "device"){
+    setDeviceDest(p);
+  }else{
+    $("destPath").value = p;
+    refreshHints();          // 程序化改值不会触发 input 事件，提示得手动重算
+  }
   closeBrowser();
-  refreshHints();          // 程序化改值不会触发 input 事件，提示得手动重算
 }
+
+// 给当前插着的这张卡单独指定目录（path 传空 = 改回默认目录）
+async function setDeviceDest(path, uuid){
+  const u = uuid || curDevUuid;
+  if(!u) return toast("先插上设备再指定");
+  const d = (LAST_DEV && (!uuid || uuid === curDevUuid)) ? LAST_DEV : null;
+  const label = d ? `${fmtSize(d.size)} · ${esc(d.uuid_short || "")}` : "";
+  const r = await fetch("api/device", {
+    method:"POST", headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({uuid: u, dest: path || "", label})
+  }).then(r=>r.json());
+  if(!r.ok) return toast(r.error || "保存失败");
+  CFG = r.config || CFG;
+  renderDeviceList();
+  toast(path ? "已记下这张卡的目录" : "已改回默认目录");
+  refreshAll(false);
+}
+async function resetDeviceDest(uuid){ await setDeviceDest("", uuid); }
 
 document.addEventListener("DOMContentLoaded", async ()=>{
   await refreshAll(true);

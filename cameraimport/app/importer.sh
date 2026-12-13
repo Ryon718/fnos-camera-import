@@ -138,6 +138,26 @@ PY
     printf '%s' "$v"
 }
 
+# 某张卡（按分区 UUID）用户单独指定的目录。没指定就返回默认目录。
+# 为什么要认 UUID 而不是型号：Pocket 3 和 Mavic 都报 DJI，型号串经常是空的，
+# 按品牌猜必然认错；UUID 是每张卡唯一的，且用户完全不用关心它是什么。
+device_dest() {  # uuid_full
+    local u="$1" v=""
+    if [ -n "$u" ] && [ -n "$PYBIN" ]; then
+        v=$("$PYBIN" - "$CONFIG" "$u" <<'PY' 2>/dev/null
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+    e = (d.get("devices") or {}).get(sys.argv[2]) or {}
+    print(e.get("dest") or "")
+except Exception:
+    pass
+PY
+)
+    fi
+    printf '%s' "${v:-$DEST_DEFAULT}"
+}
+
 if [ ! -f "$CONFIG" ]; then
     log "缺少配置文件 $CONFIG"
     exit 1
@@ -146,7 +166,10 @@ fi
 ENABLED=$(get_cfg enabled true)
 [ "$ENABLED" = "true" ] || { log "自动导入已停用"; exit 0; }
 
-DEST=$(get_cfg dest_path "/vol1/1000/Photos/Camera")
+# 默认目标目录：没有单独指定保存位置的设备都存到这里。
+# DEST 是「当前这个分区」实际用的目录，在 process_part 里按 UUID 改写。
+DEST_DEFAULT=$(get_cfg dest_path "/vol1/1000/Photos/Camera")
+DEST="$DEST_DEFAULT"
 INCLUDE_LRF=$(get_cfg include_lrf false)
 DELETE_SRC=$(get_cfg delete_source false)
 EJECT=$(get_cfg eject_after true)
@@ -164,9 +187,9 @@ esac
 
 # 目标目录若不在该用户自己的目录下，文件会被 chown 给该用户、却摆在别人的目录里：
 # 飞牛文件管理器按目录树展示，详情页的所有者按 inode 的 uid —— 两者不是一回事。
-DEST_UID=$(printf '%s' "$DEST" | sed -n 's#^/vol[0-9][0-9]*/\([0-9][0-9]*\)/.*#\1#p')
+DEST_UID=$(printf '%s' "$DEST_DEFAULT" | sed -n 's#^/vol[0-9][0-9]*/\([0-9][0-9]*\)/.*#\1#p')
 if [ -n "$DEST_UID" ] && [ "$DEST_UID" != "$OWNER_UID" ]; then
-    log "警告：目标 $DEST 位于 uid=$DEST_UID 的目录下，但所有者将设为 uid=$OWNER_UID"
+    log "警告：默认目录 $DEST_DEFAULT 位于 uid=$DEST_UID 的目录下，但所有者将设为 uid=$OWNER_UID"
 fi
 
 # ---------- 通知开关 ----------
@@ -304,6 +327,64 @@ fi
 
 log "==== 任务开始 目标=$DEST 用户=$OWNER_UID 含LRF=$INCLUDE_LRF 删源=$DELETE_SRC 弹出=$EJECT ===="
 
+# ---------- 清理源文件 ----------
+# $1 挂载点，$2 清单（每行：源文件绝对路径<TAB>字节数）
+#
+# 清单里只能有「目标库确实存在同名同字节数副本」的文件 —— 删卡上的素材不可恢复，
+# 判据不能比判重更松。
+#
+# 为什么按「基名」删、而不是只删清单里的那一个文件：DJI 一条视频在卡上是三个文件
+# 共用基名 —— DJI_0001.MP4（本体）+ DJI_0001.LRF（低码率代理）+ DJI_0001.THM
+# （缩略图）。以前只删本体、并且把 LRF/THM 排除在导入之外，结果是卡上剩下两个
+# 没有本体的附属文件：相机浏览时仍按数据库里的记录列出条目，点开却发现播不了，
+# 界面上就是一堆「打不开的占位图」。1.0.17 起按基名一起清。
+cleanup_src() {
+    local MP="$1" LIST="$2"
+    local -A DELBASE=()
+    local f sz b
+    while IFS=$'\t' read -r f sz; do
+        [ -n "$f" ] || continue
+        [ -f "$f" ] || continue
+        b="${f##*/}"; b="${b%.*}"
+        [ -n "$b" ] && DELBASE["$b"]=1
+    done < "$LIST"
+    if [ "${#DELBASE[@]}" -eq 0 ]; then
+        printf '0 0'
+        return 0
+    fi
+
+    local ndel=0 nfail=0
+    while IFS= read -r f; do
+        b="${f##*/}"; b="${b%.*}"
+        [ -n "${DELBASE[$b]:-}" ] || continue
+        if rm -f -- "$f" 2>>"$LOG"; then
+            ndel=$((ndel + 1))
+        else
+            nfail=$((nfail + 1))
+        fi
+    done < <(find "$MP/DCIM" -type f 2>/dev/null)
+
+    # 只在 DCIM 内部收空目录（-mindepth 1 保住 DCIM 本身，相机下次写入不需要它被重建）
+    find "$MP/DCIM" -mindepth 1 -type d -empty -delete 2>/dev/null
+    printf '%s %s' "$ndel" "$nfail"
+}
+
+# 删完把卡上还剩什么如实写进日志。
+# 相机屏幕上的「打不开的占位图」往往就是这些残留（比如只删了 MP4、留下同基名的
+# THM/LRF），但用户看不见文件、我们也看不见相机屏幕 —— 不打清单就只能靠猜。
+log_src_left() {
+    local MP="$1" n
+    n=$(find "$MP/DCIM" -type f 2>/dev/null | wc -l)
+    if [ "$n" -eq 0 ]; then
+        log "源 DCIM 已清空"
+        return 0
+    fi
+    log "源 DCIM 仍有 $n 个文件未删除（列出前 10 个）"
+    find "$MP/DCIM" -type f -printf '  %10s  %P\n' 2>/dev/null | head -10 | while IFS= read -r l; do
+        log "$l"
+    done
+}
+
 # ---------- 单个分区 ----------
 process_part() {
     local DEV="$1"
@@ -353,6 +434,16 @@ process_part() {
     SIZE=$(blockdev --getsize64 "/dev/$DEV" 2>/dev/null)
     TAG="$(( ${SIZE:-0} / 1073741824 ))G-${UUID:-x}"   # 只用于通知里标识设备，不进目录
 
+    # 按设备分配目录：config.json 的 devices 里按键是分区 UUID。
+    # 相机在机身里格式化会换 UUID，那时这里会静默落到默认目录 —— 所以一定要
+    # 在日志里写明，否则用户只会看到「设置莫名其妙失效了」却查不到原因。
+    DEST=$(device_dest "$UUIDFULL")
+    if [ "$DEST" = "$DEST_DEFAULT" ]; then
+        log "/dev/$DEV（$UUID）未单独指定目录，使用默认 $DEST"
+    else
+        log "/dev/$DEV（$UUID）按卡指定存到 $DEST"
+    fi
+
     mkdir -p "$DEST" 2>/dev/null
     chown "$OWNER_UID:$OWNER_GID" "$DEST" 2>/dev/null
 
@@ -377,7 +468,14 @@ process_part() {
     # 所以先对整个目标库建一次「文件名 + 字节数」索引，跨目录认定同一个文件。
     mkdir -p "$STAGE"
     local IDX="$STAGE/have.$$.idx"
-    find "$DEST" -name '.cameraimport-partial' -prune -o -type f -printf '%f\t%s\n' 2>/dev/null > "$IDX"
+    # 索引要把「默认目录」也一起扫。用户刚给某张卡单独指了目录时，之前导过的
+    # 那批文件还躺在默认目录下，只索引新目录会把它们当成「没导入过」—— 一插卡
+    # 就是几十 GB 的整库重传。两个目录相同时只扫一次，行为与旧版完全一致。
+    : > "$IDX"
+    find "$DEST" -name '.cameraimport-partial' -prune -o -type f -printf '%f\t%s\n' 2>/dev/null >> "$IDX"
+    if [ "$DEST_DEFAULT" != "$DEST" ] && [ -d "$DEST_DEFAULT" ]; then
+        find "$DEST_DEFAULT" -name '.cameraimport-partial' -prune -o -type f -printf '%f\t%s\n' 2>/dev/null >> "$IDX"
+    fi
     local HAVE_N
     HAVE_N=$(awk 'END{print NR}' "$IDX")
     local -A HAVESET=()
@@ -408,7 +506,12 @@ process_part() {
     fi
 
     local PLAN="$STAGE/plan.$$.tsv"
+    # 本次「库里已有、所以没进队列」的源文件。删源功能必须也认这份清单：
+    # 一张卡第二次插进来时 PEND=0，以前直接 return，卡上一个文件都不会删 ——
+    # 用户的感受就是「勾了删除，卡里还是满的」。
+    local SKIPLIST="$STAGE/skip.$$.tsv"
     : > "$PLAN"
+    : > "$SKIPLIST"
     local full name leaf bucket size SKIP_HAVE=0 REPAIR=0 tgt tsz tmt smt mgap
     while IFS=$'\t' read -r full size; do
         [ -z "$full" ] && continue
@@ -452,6 +555,7 @@ process_part() {
         # 库里已有同名且字节数完全相同的文件 → 已导入过，不进本次队列
         if [ -n "${HAVESET["$name|$size"]:-}" ]; then
             SKIP_HAVE=$((SKIP_HAVE + 1))
+            printf '%s\t%s\n' "$full" "$size" >> "$SKIPLIST"
             continue
         fi
 
@@ -475,8 +579,20 @@ process_part() {
     case "$BYTES_TOTAL" in ''|*[!0-9]*) BYTES_TOTAL=0 ;; esac
 
     if [ "$PEND" -eq 0 ]; then
-        log "/dev/$DEV 无新增素材（源 $TOTAL 个，已全部导入过），跳过"
-        rm -f "$PLAN"
+        log "/dev/$DEV 无新增素材（源 $TOTAL 个，已全部导入过），跳过传输"
+        # 但「跳过传输」不等于「跳过清理」：勾了删源的用户第二次插卡，期待的是
+        # 卡被清空，而不是原样不动。这里只删「库里确实有同名同字节数副本」的
+        # 那批（SKIPLIST），判据与判重完全一致。
+        if [ "$del_src" = "true" ] && [ -s "$SKIPLIST" ]; then
+            local cres cdel cfail
+            cres=$(cleanup_src "$MP" "$SKIPLIST")
+            cdel="${cres% *}"; cfail="${cres#* }"
+            log "按配置清理已在库的源文件：删除 $cdel 个（含同基名的 .LRF/.THM 等附属文件），失败 ${cfail:-0} 个"
+            [ "${cfail:-0}" -gt 0 ] && log "有 $cfail 个源文件删除失败，可能是卡为只读或被占用"
+            sync
+            log_src_left "$MP"
+        fi
+        rm -f "$PLAN" "$SKIPLIST"
         [ "$OWN" = "1" ] && umount "$MP" 2>/dev/null
         set_status false idle "" "" 0 0
         return 0
@@ -841,9 +957,30 @@ process_part() {
     if [ "$del_src" = "true" ]; then
         if [ "$BAD" -eq 0 ]; then
             log "按配置清理已校验的源文件…"
-            find "$MP/DCIM" -type f ! -iname '*.THM' ! -iname '*.DAT' \
-                 ${FEX[@]+"${FEX[@]}"} -delete 2>>"$LOG"
-            find "$MP/DCIM" -type d -empty -delete 2>>"$LOG"
+            # 按「基名」清，而不是只删本体。DJI 一条视频在卡上是三个同级文件共用
+            # 基名：MP4（本体）+ LRF（低码率代理）+ THM（缩略图）。旧逻辑把
+            # THM/LRF/DAT 排除在外只删 MP4，结果是卡上留下一堆没有本体的附属
+            # 文件 —— 相机相册仍按自己的数据库列出条目，点开播不了，屏幕上就是
+            # 一排「带感叹号的占位图」，用户只会认为「勾了删除却没删干净」。
+            #
+            # 清单取「本次导入的（PLAN）+ 库里已有所以跳过的（SKIPLIST）」，
+            # 判据与判重完全一致：只有确认目标库里有同名同字节数副本的基名才删。
+            local CLIST="$STAGE/clean.$$.tsv"
+            : > "$CLIST"
+            while IFS=$'\t' read -r cb cleaf cname csz; do
+                [ -n "$cname" ] || continue
+                printf '%s\t%s\n' "$cleaf/$cname" "$csz" >> "$CLIST"
+            done < "$PLAN"
+            [ -s "$SKIPLIST" ] && cat "$SKIPLIST" >> "$CLIST"
+            local cres cdel cfail
+            cres=$(cleanup_src "$MP" "$CLIST")
+            cdel="${cres% *}"; cfail="${cres#* }"
+            log "已删除 $cdel 个源文件（含同基名的 LRF/THM/DAT 等附属文件），失败 ${cfail:-0} 个"
+            # 删完落盘再报告：不 sync 的话清单可能还是删之前的状态
+            sync
+            log_src_left "$MP"
+            rm -f "$CLIST"
+            find "$MP/DCIM" -mindepth 1 -type d -empty -delete 2>>"$LOG"
         else
             log "校验有异常，拒绝删除源文件（保护素材）"
         fi

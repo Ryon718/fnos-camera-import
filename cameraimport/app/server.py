@@ -11,6 +11,7 @@ import os
 import posixpath
 import socket
 import socketserver
+import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -50,6 +51,11 @@ DEFAULT_CONFIG = {
     "delete_source": False,
     "eject_after": True,
     "skip_when_low_space": 10,
+    # 按卡指定保存位置的映射：{"<分区UUID>": {"dest": "/vol1/...", "label": "...", "ts": 0}}
+    # 用户的诉求是「不同设备进不同目录」。不去猜厂商型号（Pocket 3 和 Mavic 都
+    # 报 DJI，型号串经常是空的），而是认每张卡唯一的分区 UUID、由用户点一次
+    # 指定。没记录的卡一律落到默认 dest_path。
+    "devices": {},
     "notify": {
         "enabled": False,
         "channel": "feishu",
@@ -260,7 +266,47 @@ def _usb_speed(block_dir):
     return ""
 
 
-def connected_devices():
+def _uuid_map():
+    """设备名 → 分区 UUID。
+
+    优先读 /dev/disk/by-uuid 的符号链接：不依赖 PATH 里有没有 blkid。
+    实测非 root 用户的 PATH 里没有 /usr/sbin，直接调 blkid 会 "command not found"，
+    结果所有设备都拿不到 UUID —— 界面就会一直显示「这张卡没有单独指定」，
+    用户点了指定也记不住。拿不到时才退回 blkid，并带上绝对路径再试一次。
+    """
+    m = {}
+    try:
+        for p in glob.glob("/dev/disk/by-uuid/*"):
+            try:
+                dev = os.path.realpath(p)
+            except OSError:
+                continue
+            m[os.path.basename(dev)] = os.path.basename(p)
+    except OSError:
+        pass
+    return m
+
+
+def _dev_uuid(dev, umap=None):
+    name = os.path.basename(dev)
+    if umap and name in umap:
+        return umap[name]
+    for exe in ("blkid", "/usr/sbin/blkid", "/sbin/blkid", "/usr/bin/blkid"):
+        try:
+            r = subprocess.run([exe, "-o", "value", "-s", "UUID", dev],
+                               capture_output=True, text=True, timeout=3)
+            if r.returncode == 0 and r.stdout.strip():
+                return r.stdout.strip()
+        except Exception:
+            continue
+    return ""
+
+
+def connected_devices(cfg=None):
+    cfg = cfg or load_config()
+    bound_map = cfg.get("devices") or {}
+    default_dest = cfg.get("dest_path") or ""
+    umap = _uuid_map()
     devs = []
     for d in glob.glob("/sys/block/sd*"):
         try:
@@ -269,11 +315,27 @@ def connected_devices():
             model = _read_text(os.path.join(d, "device", "model"))
             size = int(_read_text(os.path.join(d, "size"))) * 512
             sp = _usb_speed(d)
+            name = os.path.basename(d)
+            # 先找分区（sdX1/sdX2…），整盘没有分区表时再看整盘本身
+            uuid = ""
+            for p in sorted(glob.glob(os.path.join(d, name + "*"))):
+                pu = _dev_uuid("/dev/" + os.path.basename(p), umap)
+                if pu:
+                    uuid = pu
+                    break
+            if not uuid:
+                uuid = _dev_uuid("/dev/" + name, umap)
+            entry = bound_map.get(uuid) or {}
             devs.append({
-                "name": os.path.basename(d),
+                "name": name,
                 "model": model,
                 "size": size,
                 "link": (sp + "Mbps") if sp else "",
+                "uuid": uuid,
+                "uuid_short": uuid[:8],
+                "bound": bool(uuid and uuid in bound_map),
+                "dest": entry.get("dest") or default_dest,
+                "label": entry.get("label") or "",
             })
         except Exception:
             continue
@@ -382,11 +444,12 @@ class Handler(BaseHTTPRequestHandler):
             })
 
         if path == "/api/status":
+            cfg = load_config()
             return self._json({
                 "status": read_status(),
-                "devices": connected_devices(),
+                "devices": connected_devices(cfg),
                 "history": read_history(),
-                "config": public_config(load_config()),
+                "config": public_config(cfg),
             })
 
         if path == "/api/log":
@@ -473,6 +536,32 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError as e:
                     return self._json({"ok": False, "error": str(e)}, 400)
             cfg.pop("webhook", None)
+            save_config(cfg)
+            return self._json({"ok": True, "config": public_config(cfg)})
+
+        if path == "/api/device":
+            # 给「某一张卡」单独指定目录（或改回默认）。
+            # 单独做一个接口而不是塞进 /api/config：这个动作是「针对当前插着的
+            # 那张卡」的一次性操作，和保存整页设置是两件事，混在一起容易在用户
+            # 只改了一处时把别的设置一起覆盖。
+            cfg = load_config()
+            uuid = str(body.get("uuid") or "").strip()
+            if (not uuid) or len(uuid) > 64 or any(c in uuid for c in " \t/\\"):
+                return self._json({"ok": False, "error": "设备标识非法"}, 400)
+            devices = dict(cfg.get("devices") or {})
+            dest = str(body.get("dest") or "").strip()
+            if dest:
+                dest = posixpath.normpath(dest).rstrip("/")
+                if not dest.startswith(ALLOW_PREFIX) or ".." in dest:
+                    return self._json({"ok": False, "error": "目录必须在 /vol 下"}, 400)
+                devices[uuid] = {
+                    "dest": dest,
+                    "label": str(body.get("label") or "")[:40],
+                    "ts": int(time.time()),
+                }
+            else:
+                devices.pop(uuid, None)      # 传空目录 = 改回默认目录
+            cfg["devices"] = devices
             save_config(cfg)
             return self._json({"ok": True, "config": public_config(cfg)})
 
