@@ -205,6 +205,32 @@ def _read_text(path):
         return f.read().strip()
 
 
+def app_version():
+    """包 manifest 里的 version，写在侧栏底部 —— 出问题时报版本号最省事。
+
+    manifest 不在程序目录里：实测安装后程序平铺在 /vol1/@appcenter/<app>/，
+    而 manifest 被放在 /var/apps/<app>/manifest。这里把两种布局都试一遍，
+    都没有就返回空串（界面上不显示版本，不影响功能）。
+    """
+    app = os.environ.get("CAM_APPNAME") or APPNAME
+    for p in (os.path.join(os.path.dirname(APPDEST), "manifest"),
+              os.path.join("/var/apps", app, "manifest"),
+              os.path.join(APPDEST, "manifest")):
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                for line in f:
+                    if "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    # 安装后的 manifest 是 `version               = 1.0.16` 这种
+                    # 对齐格式（fnpack 生成），不能按 "version=" 直接找。
+                    if k.strip() == "version":
+                        return v.strip()
+        except Exception:
+            continue
+    return ""
+
+
 def read_status():
     if os.path.exists(STATUS_PATH):
         try:
@@ -450,14 +476,39 @@ class Handler(BaseHTTPRequestHandler):
                 "devices": connected_devices(cfg),
                 "history": read_history(),
                 "config": public_config(cfg),
+                "version": app_version(),
             })
 
         if path == "/api/log":
+            # 三个日志文件分开取。以前是把「导入日志 + 守护日志」拼成一个字符串
+            # 返回，守护日志接在后面 —— 用户想看一眼导入进度，得先把几百行守护
+            # 日志翻过去；而每 2~5 秒的自动刷新又把人正在读的位置冲掉。
+            which = (qs.get("which") or ["importer"])[0]
             try:
-                lines = max(1, min(2000, int((qs.get("lines") or ["200"])[0])))
+                lines = max(1, min(5000, int((qs.get("lines") or ["300"])[0])))
             except ValueError:
-                lines = 200
-            return self._json({"log": tail(LOG_PATH, lines) + "\n--- watcher ---\n" + tail(WATCH_LOG_PATH, 60)})
+                lines = 300
+            fmap = {
+                "importer": LOG_PATH,
+                "watcher": WATCH_LOG_PATH,
+                "notify": NOTIFY_LOG_PATH,
+            }
+            if which not in fmap:
+                return self._json({"ok": False, "error": "未知日志类型"}, 400)
+            fp = fmap[which]
+            size, mtime = 0, 0
+            try:
+                st = os.stat(fp)
+                size, mtime = st.st_size, int(st.st_mtime)
+            except OSError:
+                pass
+            return self._json({
+                "which": which,
+                "log": tail(fp, lines),
+                "size": size,
+                "mtime": mtime,
+                "lines": lines,
+            })
 
         if path == "/api/notify-log":
             return self._json({"log": tail(NOTIFY_LOG_PATH, 100)})
