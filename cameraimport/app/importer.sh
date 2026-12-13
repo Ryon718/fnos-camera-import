@@ -426,12 +426,6 @@ process_part() {
         fi
     fi
 
-    if [ ! -d "$MP/DCIM" ]; then
-        log "/dev/$DEV 无 DCIM 目录，跳过"
-        [ "$OWN" = "1" ] && umount "$MP" 2>/dev/null
-        return 0
-    fi
-
     local UUIDFULL UUID SIZE TAG
     UUIDFULL=$(blkid -o value -s UUID "/dev/$DEV" 2>/dev/null)
     UUID="${UUIDFULL:0:8}"
@@ -439,6 +433,27 @@ process_part() {
     [ -n "$UUIDFULL" ] && DISK_UUIDS="${DISK_UUIDS:+$DISK_UUIDS }$UUIDFULL"
     SIZE=$(blockdev --getsize64 "/dev/$DEV" 2>/dev/null)
     TAG="$(( ${SIZE:-0} / 1073741824 ))G-${UUID:-x}"   # 只用于通知里标识设备，不进目录
+
+    # 把这个分区记进「见过的卡」：UUID + 容量 + 时间，追加一行。
+    # 界面「卡片与目录」靠它列出历史设备 —— 改回默认不再等于「这张卡从列表消失」，
+    # 不插卡也能给任意一张卡指定目录。只追加、不碰 config.json，
+    # 免得和 /api/config 的整份保存互相覆盖。空卡（没有 DCIM）也要记，
+    # 否则刚格式化过的卡在界面上照样查不到。
+    if [ -n "$UUIDFULL" ]; then
+        mkdir -p "$CAM_VAR" 2>/dev/null
+        printf '%s\t%s\t%s\n' "$UUIDFULL" "${SIZE:-0}" "$(date +%s)" >> "$CAM_VAR/devices.tsv" 2>>"$LOG"
+        # 这个文件只用来「认得出来过谁」，留最近 200 张足够；不裁剪会无限长
+        if [ "$(wc -l < "$CAM_VAR/devices.tsv" 2>/dev/null || echo 0)" -gt 500 ]; then
+            tail -n 200 "$CAM_VAR/devices.tsv" > "$CAM_VAR/devices.tsv.tmp" 2>/dev/null \
+                && mv -f "$CAM_VAR/devices.tsv.tmp" "$CAM_VAR/devices.tsv"
+        fi
+    fi
+
+    if [ ! -d "$MP/DCIM" ]; then
+        log "/dev/$DEV 无 DCIM 目录，跳过"
+        [ "$OWN" = "1" ] && umount "$MP" 2>/dev/null
+        return 0
+    fi
 
     # 按设备分配目录：config.json 的 devices 里按键是分区 UUID。
     # 相机在机身里格式化会换 UUID，那时这里会静默落到默认目录 —— 所以一定要

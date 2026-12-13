@@ -368,6 +368,84 @@ def connected_devices(cfg=None):
     return devs
 
 
+def _human(n):
+    try:
+        n = float(n or 0)
+    except Exception:
+        return ""
+    for u in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or u == "TB":
+            return ("%d%s" % (n, u)) if u in ("B", "KB") else ("%.0f%s" % (n, u))
+        n /= 1024.0
+    return ""
+
+
+def known_devices(cfg=None, live=None):
+    """见过的所有卡（不只是单独指定过目录的）。
+
+    以前「改回默认」= 把 config.devices 里那条删掉，于是这张卡在界面上彻底
+    消失，想再指定一次只能把它重新插上 —— 明明 UUID 早就记下来过。
+    现在导入时顺手把「见过」记进 var/devices.tsv（追加一行，不碰 config，
+    避免和 /api/config 的写入抢），这里把它和当前插着的、以及 config 里的
+    指定合并成一张表：谁出现过就能在界面上给谁指定目录。
+    """
+    cfg = cfg or load_config()
+    assigned = cfg.get("devices") or {}
+    default_dest = cfg.get("dest_path") or ""
+    rows = {}
+    try:
+        with open(os.path.join(VAR, "devices.tsv"), "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.rstrip("\n").split("\t")
+                u = (parts[0] or "").strip()
+                if not u or len(u) > 64:
+                    continue
+                try:
+                    size = int(parts[1])
+                except Exception:
+                    size = 0
+                try:
+                    ts = int(parts[2])
+                except Exception:
+                    ts = 0
+                prev = rows.get(u)
+                if not prev or ts >= prev["ts"]:
+                    rows[u] = {"uuid": u, "size": size, "ts": ts}
+    except Exception:
+        pass
+    # 正插着的也算 —— 刚格式化过、还没导入过的卡也要能立刻指定目录
+    for d in (live or []):
+        u = d.get("uuid") or ""
+        if not u:
+            continue
+        prev = rows.get(u) or {}
+        rows[u] = {"uuid": u, "size": d.get("size") or prev.get("size") or 0,
+                   "ts": int(time.time()) if not prev else prev["ts"]}
+    # 早期版本指定过、但 devices.tsv 里还没有的卡，也要留在表里
+    for u, a in assigned.items():
+        if u and u not in rows:
+            rows[u] = {"uuid": u, "size": 0, "ts": a.get("ts") or 0}
+    out = []
+    for u, r in rows.items():
+        a = assigned.get(u) or {}
+        label = a.get("label") or ""
+        if not label:
+            # 和导入日志里的写法一致（容量 + UUID 前 8 位），这样取消指定前后
+            # 列表上那行名字不会突然从 3765-616 变成 3765-6162
+            label = ("%s · %s" % (_human(r["size"]), u[:8])).strip(" ·") if r["size"] else u[:8]
+        out.append({
+            "uuid": u,
+            "label": label,
+            "size": r["size"],
+            "dest": a.get("dest") or "",
+            "assigned": bool(a.get("dest")),
+            "fallback": default_dest,
+            "ts": max(r["ts"], a.get("ts") or 0),
+        })
+    out.sort(key=lambda x: -x["ts"])
+    return out
+
+
 def tail(path, n):
     if not os.path.exists(path):
         return "(暂无日志)"
@@ -471,9 +549,11 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/status":
             cfg = load_config()
+            devs = connected_devices(cfg)
             return self._json({
                 "status": read_status(),
-                "devices": connected_devices(cfg),
+                "devices": devs,
+                "known": known_devices(cfg, devs),
                 "history": read_history(),
                 "config": public_config(cfg),
                 "version": app_version(),

@@ -238,14 +238,14 @@
 
         <div class="sub" id="devSub" style="display:none">
           <div class="row" style="border-bottom:0">
-            <div class="label"><b>单独指定过的卡</b><span>下面这些卡存到各自的目录；没列出来的卡一律存到上面的默认目录</span></div>
+            <div class="label"><b>见过的卡</b><span>插过的卡都会留在这里；没单独指定的走上面的默认目录。不插卡也能直接指定。</span></div>
           </div>
           <div id="devList"></div>
         </div>
 
         <div class="hint">
-          给某张卡单独指定位置：插上卡后在「概览」点 <b>给这张卡指定目录</b>；已经指定过的卡会列在上面，卡没插着也能直接点 <b>改目录</b> 换位置，点 <b>改回默认</b> 就恢复走上面的默认目录。<br>
-          在相机机身里格式化会换掉卡的标识，那张卡会退回默认目录，重新指定一次就行。<br>
+          卡插过一次就会记在上面，以后不用再插着也能指定目录；<b>改回默认</b> 只是取消指定，卡仍留在列表里，随时能再指定。<br>
+          在相机机身里格式化会换掉卡的标识，那张卡会以新身份出现，重新指定一次就行。<br>
           改完点这一页下面的「保存设置」。三个设置页共用同一份配置，在哪一页保存都会一起提交。
         </div>
         <div class="actions"><button class="btn-primary" onclick="save()">保存设置</button></div>
@@ -401,7 +401,7 @@
 <div class="toast" id="toast"></div>
 
 <script>
-let CFG = {}, VOLS = [], USERS = [], curBrowse = "/vol1", timer = null, FAST = false;
+let CFG = {}, VOLS = [], USERS = [], KNOWN = [], curBrowse = "/vol1", timer = null, FAST = false;
 // 目录选择弹窗这次是给「设置里的默认目录」选，还是给「刚插上的这张卡」选
 let browseTarget = "config", browseDevUuid = "", curDevUuid = "", LAST_DEV = null;
 
@@ -556,24 +556,23 @@ function renderConfig(){
   refreshHints();
 }
 
-// 已单独指定目录的卡。没有记录时不显示这一块 —— 单卡用户不会看到任何多余的东西。
+// 见过的所有卡（不只是单独指定过目录的）。
+// UUID 记在 var/devices.tsv（导入时追加），指定关系记在 config.devices ——
+// 「改回默认」只是取消指定，卡仍然留在这张表里，随时能再指定一次。
 function renderDeviceList(){
   const sub = $("devSub"), box = $("devList");
-  const m = CFG.devices || {};
-  const keys = Object.keys(m);
-  if(!keys.length){ sub.style.display = "none"; box.innerHTML = ""; return; }
+  if(!KNOWN.length){ sub.style.display = "none"; box.innerHTML = ""; return; }
   sub.style.display = "block";
-  // 卡的身份（分区 UUID）和名字早就存进配置了，所以改目录不必再把卡插上：
-  // 这里直接给每张已记录的卡一个「改目录」，走同一个选择器。
-  box.innerHTML = keys.map(k=>{
-    const d = m[k] || {};
-    const nm = d.label || (k.slice(0, 8) + "…");
+  box.innerHTML = KNOWN.map(d=>{
+    const nm = d.label || (d.uuid.slice(0, 8) + "…");
+    const path = d.assigned ? d.dest : ("默认目录 " + (d.fallback || ""));
+    const btns = d.assigned
+      ? `<button class="btn-ghost" onclick="editDeviceDest('${esc(d.uuid)}')">改目录</button>
+         <button class="btn-ghost" onclick="resetDeviceDest('${esc(d.uuid)}')">改回默认</button>`
+      : `<button class="btn-ghost" onclick="editDeviceDest('${esc(d.uuid)}')">指定目录</button>`;
     return `<div class="row">
-      <div class="label"><b>${esc(nm)}</b><span class="mono">${esc(d.dest || "")}</span></div>
-      <div class="rowact">
-        <button class="btn-ghost" onclick="editDeviceDest('${esc(k)}')">改目录</button>
-        <button class="btn-ghost" onclick="resetDeviceDest('${esc(k)}')">改回默认</button>
-      </div>
+      <div class="label"><b>${esc(nm)}</b><span class="mono">${esc(path)}</span></div>
+      <div class="rowact">${btns}</div>
     </div>`;
   }).join("");
 }
@@ -638,6 +637,10 @@ function updateUserHint(){
 function renderStatus(s){
   const st = s.status || {};
   const running = !!st.running;
+  // 见过的卡由后端合并（导入记录 + 当前插着的 + config 里的指定），
+  // 放在这里统一刷新：插上卡不必重载整页配置，列表也能立刻多出这一张。
+  KNOWN = s.known || KNOWN;
+  renderDeviceList();
   // stale：后端发现 status.json 超过 90 秒没更新，判定上次导入异常中止。
   // 必须比"空闲"更醒目 —— 这种时候相册里可能只拷了一半，用户得知道要重来。
   const stale = !running && st.phase === "stale";
