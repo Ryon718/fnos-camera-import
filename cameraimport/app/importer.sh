@@ -374,6 +374,12 @@ cleanup_src() {
 # THM/LRF），但用户看不见文件、我们也看不见相机屏幕 —— 不打清单就只能靠猜。
 log_src_left() {
     local MP="$1" n
+    # 设备中途被拔掉时 $MP/DCIM 会整个消失。这时如果照常统计，结果是「0 个文件」
+    # 于是打印「源 DCIM 已清空」—— 明明一个都没删，日志却说清空了，比不打还糟。
+    if [ ! -d "$MP/DCIM" ]; then
+        log "源 DCIM 已不可访问（设备可能已拔出），无法确认删除结果"
+        return 0
+    fi
     n=$(find "$MP/DCIM" -type f 2>/dev/null | wc -l)
     if [ "$n" -eq 0 ]; then
         log "源 DCIM 已清空"
@@ -583,7 +589,7 @@ process_part() {
         # 但「跳过传输」不等于「跳过清理」：勾了删源的用户第二次插卡，期待的是
         # 卡被清空，而不是原样不动。这里只删「库里确实有同名同字节数副本」的
         # 那批（SKIPLIST），判据与判重完全一致。
-        if [ "$del_src" = "true" ] && [ -s "$SKIPLIST" ]; then
+        if [ "$del_src" = "true" ] && [ -s "$SKIPLIST" ] && [ -d "$MP/DCIM" ]; then
             local cres cdel cfail
             cres=$(cleanup_src "$MP" "$SKIPLIST")
             cdel="${cres% *}"; cfail="${cres#* }"
@@ -934,6 +940,20 @@ process_part() {
     if [ "$BAD" -ne 0 ]; then
         log "校验未通过：$BAD 个文件异常（已改名 $FIXED 个），本次不清理源文件"
     fi
+
+    # PLAN 到这里就没用了，但下面的「删源」还要按它的清单去删卡上的同基名文件
+    # （MP4/LRF/THM 共用基名）。以前这里直接 rm，紧接着的清理只能读到空文件 ——
+    # 实测日志出现 `plan.XXXX.tsv: No such file or directory`，然后
+    # 「已删除 0 个源文件」+「源 DCIM 仍有 2 个文件未删除」。
+    # 先把清单落一份成 CLIST（列 = 源文件路径 + 字节数），删除逻辑只认这份。
+    local CLIST="$STAGE/clean.$$.tsv"
+    : > "$CLIST"
+    local cb cleaf cname csz
+    while IFS=$'\t' read -r cb cleaf cname csz; do
+        [ -n "$cname" ] || continue
+        printf '%s\t%s\n' "$cleaf/$cname" "$csz" >> "$CLIST"
+    done < "$PLAN"
+    [ -s "$SKIPLIST" ] && cat "$SKIPLIST" >> "$CLIST"
     rm -f "$PLAN" "$sup"
 
     if [ "$ANYFAIL" -ne 0 ] || [ "$BAD" -ne 0 ]; then
@@ -955,7 +975,15 @@ process_part() {
     fi
 
     if [ "$del_src" = "true" ]; then
-        if [ "$BAD" -eq 0 ]; then
+        if [ "$BAD" -ne 0 ]; then
+            log "校验有异常，拒绝删除源文件（保护素材）"
+        elif [ ! -d "$MP/DCIM" ]; then
+            # 传输跑完、设备已经被拔掉/掉线（实测用户会等不及直接拔线）。
+            # 这时既删不了也不该报「已删除 0 个」，说清楚就好。
+            log "源设备已不在（拔线/掉线），跳过删除源文件"
+        elif [ ! -s "$CLIST" ]; then
+            log "源文件清单为空，跳过删除（本次没有可清理的文件）"
+        else
             log "按配置清理已校验的源文件…"
             # 按「基名」清，而不是只删本体。DJI 一条视频在卡上是三个同级文件共用
             # 基名：MP4（本体）+ LRF（低码率代理）+ THM（缩略图）。旧逻辑把
@@ -965,13 +993,8 @@ process_part() {
             #
             # 清单取「本次导入的（PLAN）+ 库里已有所以跳过的（SKIPLIST）」，
             # 判据与判重完全一致：只有确认目标库里有同名同字节数副本的基名才删。
-            local CLIST="$STAGE/clean.$$.tsv"
-            : > "$CLIST"
-            while IFS=$'\t' read -r cb cleaf cname csz; do
-                [ -n "$cname" ] || continue
-                printf '%s\t%s\n' "$cleaf/$cname" "$csz" >> "$CLIST"
-            done < "$PLAN"
-            [ -s "$SKIPLIST" ] && cat "$SKIPLIST" >> "$CLIST"
+            # CLIST 在上面的校验收尾处就已经落盘了 —— 那里紧跟着要删 PLAN，
+            # 顺序反了就会读到不存在的文件（见上面的说明）。
             local cres cdel cfail
             cres=$(cleanup_src "$MP" "$CLIST")
             cdel="${cres% *}"; cfail="${cres#* }"
@@ -981,8 +1004,6 @@ process_part() {
             log_src_left "$MP"
             rm -f "$CLIST"
             find "$MP/DCIM" -mindepth 1 -type d -empty -delete 2>>"$LOG"
-        else
-            log "校验有异常，拒绝删除源文件（保护素材）"
         fi
     fi
 
